@@ -283,6 +283,11 @@ def redacted_config_dict(config: AppConfig) -> dict[str, Any]:
     """
 
     data = config_to_dict(config)
+    evil_twin = data.get("evil_twin")
+    if isinstance(evil_twin, dict):
+        hostapd = evil_twin.get("hostapd")
+        if isinstance(hostapd, dict) and hostapd.get("wpa_passphrase"):
+            hostapd["wpa_passphrase"] = "set"
     secrets = config.secrets
     data["secrets"] = {
         "llm_provider": secrets.llm_provider.value,

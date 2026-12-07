@@ -1,0 +1,94 @@
+# Evil Twin sample configuration (Authorized testing only).
+#
+# Merge this section into config/config.yaml, or copy the file and point the
+# CLI at it after combining it with the rest of the app configuration.
+#
+# External tools: hostapd or hostapd-mana, dnsmasq, aireplay-ng, iptables, iw,
+# and optionally hcxdumptool. No Python dependencies are required.
+
+evil_twin:
+  # Deprecated and ignored; kept so older config files still load.
+  authorized: false
+
+  # Dual-adapter setup:
+  #   monitor_interface: monitor mode (recon + deauth)
+  #   ap_interface:      managed adapter used for the rogue AP
+  monitor_interface: wlan1
+  ap_interface: wlan2
+
+  target:
+    bssid: "AA:BB:CC:DD:EE:FF"
+    ssid: "Authorized-Test-Network"
+    channel: 6
+
+  # Optional allowlist. A target outside this list only produces a warning;
+  # operators still need explicit authorization above.
+  allowlist:
+    bssids: []
+    ssids: []
+
+  # pmkid_first | evil_twin_only | both
+  strategy: both
+
+  portal:
+    ip: 10.0.0.1
+    netmask: 24
+    port: 80
+    dhcp_start: 10.0.0.10
+    dhcp_end: 10.0.0.100
+    lease_time: 1h
+    server_name: "Free Wi-Fi"
+
+  hostapd:
+    # Use hostapd for WPA-Personal, or set wpa_mode: enterprise for
+    # hostapd-mana (binary defaults to hostapd-mana in enterprise mode).
+    binary: hostapd
+    wpa_mode: personal          # personal | enterprise
+    ssid: "Free Wi-Fi"
+    channel: 6
+    hw_mode: g
+    country_code: US
+    # Decoy passphrase for the personal-mode AP. Keep it different from the
+    # real network so clients fall through to the captive portal.
+    wpa_passphrase: "decoy-passphrase"
+    mana_wpe: true
+    mana_credout: ""
+
+  deauth:
+    # 0 means continuous deauth until teardown.
+    count: 0
+    interval_seconds: 5.0
+    target_client: ""           # empty = broadcast all clients
+
+  timeouts:
+    ap_up_seconds: 20.0
+    client_assoc_seconds: 120.0
+    portal_active_seconds: 30.0
+    credential_seconds: 300.0
+
+  hcxdumptool:
+    binary: hcxdumptool
+    # Extra arguments are appended verbatim; useful for version-specific
+    # filters or status flags.
+    args: []
+    timeout_seconds: 60.0
+
+  # Tool names are configurable so unusual installations work without code
+  # changes. Use absolute paths if the tools are outside PATH.
+  ip_binary: ip
+  iw_binary: iw
+  dnsmasq_binary: dnsmasq
+  aireplay_binary: aireplay-ng
+  iptables_binary: iptables
+
+  # Credentials are redacted at INFO by default. Full capture is written to
+  # the JSONL sink and logged at DEBUG only when this is true.
+  log_credentials: false
+  stop_after_capture: true
+
+  # Show hostapd/dnsmasq/aireplay-ng/hcxdumptool logs in xterm viewers.
+  open_xterm: true
+
+  # Session logs and the JSONL result sink live here / data/evil_twin.jsonl.
+  output_dir: captures/evil_twin
+  result_path: data/evil_twin.jsonl

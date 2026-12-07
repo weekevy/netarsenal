@@ -81,13 +81,41 @@ def test_default_paths_and_drivers(monkeypatch) -> None:
 def test_xterm_geometry_is_medium_and_right_aligned(monkeypatch) -> None:
     monkeypatch.setattr(wifi_toolkit, "_screen_size", lambda: (1920, 1080))
 
-    assert wifi_toolkit.xterm_geometry() == "110x32-30+40"
+    assert wifi_toolkit.xterm_geometry() == "100x30-40+60"
 
 
 def test_xterm_geometry_shrinks_on_small_screens(monkeypatch) -> None:
     monkeypatch.setattr(wifi_toolkit, "_screen_size", lambda: (1024, 600))
 
-    assert wifi_toolkit.xterm_geometry() == "102x30-30+40"
+    assert wifi_toolkit.xterm_geometry() == "85x25-40+60"
+
+
+def test_xterm_font_uses_override(monkeypatch) -> None:
+    monkeypatch.setenv("NETARESENAL_WIFI_XTERM_FONT", "JetBrains Mono 12")
+
+    assert wifi_toolkit.xterm_font() == ("JetBrains Mono", 12)
+
+
+def test_xterm_font_falls_back_to_monospace(monkeypatch) -> None:
+    monkeypatch.delenv("NETARESENAL_WIFI_XTERM_FONT", raising=False)
+    monkeypatch.delenv("NETSENTINEL_WIFI_XTERM_FONT", raising=False)
+    monkeypatch.setattr(wifi_toolkit, "_find_tool", lambda name: None)
+
+    assert wifi_toolkit.xterm_font() == ("Monospace", wifi_toolkit.XTERM_FONT_SIZE)
+
+
+def test_parse_font_spec_splits_family_and_size() -> None:
+    assert wifi_toolkit._parse_font_spec("'Ubuntu Mono 13'") == ("Ubuntu Mono", 13)
+    assert wifi_toolkit._parse_font_spec("Monospace") == ("Monospace", None)
+
+
+def test_xterm_script_tees_output_and_holds_the_window(tmp_path: Path) -> None:
+    log = tmp_path / "tool.log"
+    script = wifi_toolkit._xterm_script("echo hello", log)
+
+    assert "tee" in script
+    assert "read -r -t 8" in script
+    assert "exit $status" in script
 
 
 def test_xterm_scan_available_requires_display(monkeypatch) -> None:
@@ -164,6 +192,7 @@ def test_scan_with_xterm_builds_window_and_parses_csv(
 
     monkeypatch.setattr(wifi_toolkit, "_find_tool", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(wifi_toolkit, "_screen_size", lambda: (1920, 1080))
+    monkeypatch.setattr(wifi_toolkit, "xterm_font", lambda: ("Test Mono", 13))
     monkeypatch.setattr(wifi_toolkit, "find_airodump", lambda: "/usr/sbin/airodump-ng")
     monkeypatch.setattr(wifi_toolkit.subprocess, "Popen", FakeProcess)
     monkeypatch.setattr(wifi_toolkit.os, "geteuid", lambda: 0)
@@ -178,8 +207,8 @@ def test_scan_with_xterm_builds_window_and_parses_csv(
     assert isinstance(command, list)
     assert command[0] == "/usr/bin/xterm"
     assert command[command.index("-geometry") + 1] == wifi_toolkit.xterm_geometry()
-    assert command[command.index("-fs") + 1] == str(wifi_toolkit.XTERM_FONT_SIZE)
-    assert command[command.index("-fa") + 1] == wifi_toolkit.XTERM_FONT
+    assert command[command.index("-fs") + 1] == "13"
+    assert command[command.index("-fa") + 1] == "Test Mono"
     assert "airodump-ng scan" in command[command.index("-title") + 1]
     assert "timeout -s INT 7" in command[-1]
     assert not list(tmp_path.glob(".netaresenal_scan_*.err"))
@@ -203,6 +232,7 @@ def test_scan_with_xterm_reports_root_error(monkeypatch, tmp_path: Path) -> None
 
     monkeypatch.setattr(wifi_toolkit, "_find_tool", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(wifi_toolkit, "_screen_size", lambda: (1920, 1080))
+    monkeypatch.setattr(wifi_toolkit, "xterm_font", lambda: ("Test Mono", 13))
     monkeypatch.setattr(wifi_toolkit, "find_airodump", lambda: "/usr/sbin/airodump-ng")
     monkeypatch.setattr(wifi_toolkit.subprocess, "Popen", FakeProcess)
     monkeypatch.setattr(wifi_toolkit.os, "geteuid", lambda: 1000)
@@ -214,3 +244,14 @@ def test_scan_with_xterm_reports_root_error(monkeypatch, tmp_path: Path) -> None
     assert aps == []
     assert error == "requires root; grant sudo access or run as root"
 
+
+
+def test_strongest_ap_picks_the_strongest_signal() -> None:
+    aps: list[dict[str, object]] = [
+        {"ssid": "weak", "signal": -80.0},
+        {"ssid": "unknown", "signal": None},
+        {"ssid": "strong", "signal": -40.0},
+    ]
+
+    assert wifi_toolkit.strongest_ap(aps) == {"ssid": "strong", "signal": -40.0}
+    assert wifi_toolkit.strongest_ap([]) is None

@@ -22,6 +22,7 @@ alerts to Telegram, Discord, or the desktop.
 - [Quickstart: Docker](#quickstart-docker)
 - [Quickstart: native Python](#quickstart-native-python)
 - [Interactive shell](#interactive-shell)
+- [Evil Twin (authorized testing only)](#evil-twin-authorized-testing-only)
 - [CLI reference](#cli-reference)
 - [Shell commands](#shell-commands)
 - [Configuration](#configuration)
@@ -48,6 +49,7 @@ alerts to Telegram, Discord, or the desktop.
 | Alerts | Telegram Bot API, Discord webhook, desktop notifications |
 | Storage | SQLite (`data/netaresenal.db`) + append-only JSONL (`data/events.jsonl`) |
 | Control shell | Single `prompt_toolkit` REPL with completion and history; bettercap-style commands |
+| Active Wi-Fi test | Authorized Evil Twin orchestration with a dual-adapter requirement, captive portal, and optional PMKID capture |
 | Setup | Guided `setup` command inside the same shell; no separate wizard or menu |
 | Packaging | Docker/compose and a standard `pyproject.toml` venv path |
 | Tests | `pytest` with mocked HTTP transports and fixture packets |
@@ -127,6 +129,7 @@ that touches the host kernel or wireless adapter stays native.
 | Monitor mode, channel control, driver rebind | **Host** | Needs the host kernel, wireless stack, `iw`/`airmon-ng`, and `sudo`. |
 | Desktop notifications | **Host** | Needs the desktop session's D-Bus/`notify-send`. |
 | USB Wi-Fi passthrough | **Host** | Fragile in containers; keep the adapter on the host. |
+| Evil Twin (`netaresenal evil-twin`) | **Host** | Needs two adapters, AP monitor control, `hostapd`-family tools, DHCP, and firewall rules. |
 
 Rule of thumb: **capture and analysis can be containerized; adapter and
 terminal control cannot.**
@@ -305,7 +308,7 @@ wifi — Monitor mode, access-point scans, deauth, handshakes, and pcaps.
   install     List missing Wi-Fi tools and install hints.
   scan        Scan for nearby networks in a live airodump-ng window.
   list        Show the access points from the last scan.
-  target      Select an access point from the last scan.   usage: target <n>
+  target      Select an access point from the last scan.   usage: target <bssid|ssid|n>
   ...
 Type `exit` to return to the main menu, or `help <command>` for usage.
 netaresenal/wifi > scan
@@ -323,7 +326,7 @@ main menu. Commands can still be run one-shot from the main menu, for example
 
 | Module | Commands inside |
 |---|---|
-| `wifi` | `status`, `setup [driver [preferred\|fallback\|<name>] \| monitor on\|off]`, `install`, `scan [s]`, `list`, `target <n>`, `kick [n]`, `handshake [s]`, `wpscrack [wordlist]`, `pcap [s]`, `channel <n>`, `restore` |
+| `wifi` | `status`, `setup [driver [preferred\|fallback\|<name>] \| monitor on\|off]`, `install`, `scan [s]`, `list`, `target <bssid\|ssid\|n>`, `kick [n]`, `handshake [s]`, `wpscrack [wordlist]`, `pcap [s]`, `channel <n>`, `restore` |
 | `sniff` (`sniffing`, `capture`) | `packets`, `traffic`, `interfaces`, `replay <file>` |
 | `monitor` | `run`, `start`, `stop`, `restart`, `status`, `events`, `ticker on\|off` |
 | `config` | `set`, `get`, `show`, `save`, `reload`, `setup` |
@@ -359,7 +362,7 @@ netaresenal/wifi > setup driver fallback      # switch kernel driver
 netaresenal/wifi > setup monitor off          # leave monitor mode
 netaresenal/wifi > install                    # missing tools + install hints
 netaresenal/wifi > scan 15                    # list nearby access points
-netaresenal/wifi > target 3                   # select one
+netaresenal/wifi > target AA:BB:CC:DD:EE:FF  # select one (BSSID, SSID, or row number)
 netaresenal/wifi > kick 20                    # deauth all clients
 netaresenal/wifi > handshake 60               # capture a WPA handshake
 netaresenal/wifi > wpscrack /usr/share/wordlists/rockyou.txt
@@ -380,12 +383,14 @@ with the given wordlist. Captures, handshakes, and crack logs are written under
 `.gz` are decompressed automatically. `restore` also runs on shell exit when
 monitor mode was enabled by the toolkit.
 
-`scan`, `kick`, `handshake`, `pcap`, and `wpscrack` open a large `xterm`
-window docked to the right edge of the screen with a 14pt monospace font, so
-you can watch `airodump-ng`, `aireplay-ng`, and `aircrack-ng` work live. The
-window closes when the tool finishes and the shell then prints the parsed
-result. On a headless host, or when `xterm` is unavailable, they fall back to
-silent capture; force that behavior with `NETARESENAL_WIFI_XTERM=0`.
+`scan`, `kick`, `handshake`, `pcap`, and `wpscrack` open a medium `xterm`
+window docked to the right edge of the screen, using the desktop's monospace
+font, so you can watch `airodump-ng`, `aireplay-ng`, and `aircrack-ng` work
+live. The window stays open for a few seconds after the tool exits so its final
+output is readable, and the shell then prints the parsed result. Override the
+font with `NETARESENAL_WIFI_XTERM_FONT="Family 12"`. On a headless host, or
+when `xterm` is unavailable, they fall back to silent capture; force that
+behavior with `NETARESENAL_WIFI_XTERM=0`.
 
 Only use these active attacks on networks you own or are authorized to test.
 
@@ -436,6 +441,102 @@ The shell runs on the host only: it needs a real TTY and the host interface
 list. In scripts, systemd, or CI use `netaresenal run` (native or in Docker)
 instead.
 
+## Evil Twin (authorized testing only)
+
+The `evil_twin` module is an **active** test for networks you own or are
+explicitly authorized to assess. It drives proven external tools instead of
+reimplementing 802.11, DHCP, or hostapd in Python:
+
+| Role | Tool |
+|---|---|
+| Rogue access point | `hostapd` (WPA-Personal) or `hostapd-mana` (WPA-Enterprise, `mana_wpe=1`, `mana_credout`) |
+| DHCP and DNS hijack | `dnsmasq` |
+| Deauthentication | `aireplay-ng` on a monitor-mode adapter |
+| Captive portal | Python standard-library HTTP server |
+| Redirect | `iptables` NAT PREROUTING rule |
+| Optional PMKID | `hcxdumptool` |
+
+The orchestrator is a real event-driven state machine, not a sleep script:
+
+```text
+IDLE -> RECON -> AP_UP -> DEAUTH_LOOP -> CLIENT_ASSOC
+     -> PORTAL_ACTIVE -> CRED_CAPTURED -> TEARDOWN
+```
+
+`ERROR` is reachable from every live state. Transitions come from hostapd log
+lines (`AP-ENABLED`, `AP-STA-CONNECTED`), `iw` interface checks, dnsmasq
+`DHCPACK`, iptables rule state, portal POSTs, process exits, and hard deadlines.
+Hostapd, dnsmasq, aireplay-ng, and hcxdumptool logs are shown live in xterm
+windows when a display is available; set `open_xterm: false` or pass
+`--no-xterm` to keep them in the session log files.
+
+**Requirements and guardrails**
+
+1. Two adapters: one in monitor mode for recon/deauth, one managed adapter for
+   the rogue AP. Missing interface names are detected automatically; startup
+   still fails fast if the adapters are missing, identical, or in the wrong mode.
+2. Tools on `PATH` (or set absolute binary paths in config): `hostapd` or
+   `hostapd-mana`, `dnsmasq`, `aireplay-ng`, `iptables`, `iw`, and `ip`.
+   `hcxdumptool` is optional unless `strategy: pmkid_first`.
+3. Target BSSID/SSID/channel are configuration or CLI options. In the shell,
+   the selected scan target is used automatically; with no selection it picks
+   the strongest AP, and with no scan results it scans first. The target SSID,
+   BSSID, channel, and portal page name all come from that AP. With no BSSID,
+   the rogue AP still runs but deauth is skipped.
+4. Optional `allowlist.bssids` / `allowlist.ssids` warns when the selected
+   target is outside the engagement scope. It is a warning, not a substitute
+   for real authorization.
+
+Start with a dry run. It validates config, both adapter modes, tool
+availability, and privileges without spawning hostapd, dnsmasq, or
+aireplay-ng:
+
+```bash
+# Merge config/evil_twin.example.yaml into config/config.yaml, or edit the
+# evil_twin: section already present in config/config.yaml.
+netaresenal evil-twin --dry-run \
+  --monitor-interface wlan1 --ap-interface wlan2 \
+  --bssid AA:BB:CC:DD:EE:FF --ssid Authorized-Test --channel 6
+```
+
+Run the session from the CLI:
+
+```bash
+sudo netaresenal evil-twin
+```
+
+Or from the interactive shell:
+
+```text
+netaresenal > wifi
+netaresenal/wifi > scan
+netaresenal/wifi > target HomeWifi
+netaresenal/wifi > eviltwins dry-run
+netaresenal/wifi > eviltwins start
+netaresenal/wifi > eviltwins status
+```
+
+Strategies:
+
+- `both` (default) tries PMKID capture first, then runs the Evil Twin, portal,
+  and deauth flow.
+- `pmkid_first` stops after a successful PMKID capture and falls back to the
+  Evil Twin flow when no PMKID is observed.
+- `evil_twin_only` skips `hcxdumptool` entirely.
+
+Cleanup is unconditional: normal exit, exceptions, Ctrl+C, and SIGTERM stop
+every owned process group, remove the redirect rule, delete the temporary AP
+address, close the portal, and remove temporary hostapd/dnsmasq configs. Session
+logs stay under `captures/evil_twin/session_*` and records are appended to
+`data/evil_twin.jsonl` (both configurable). Credentials are redacted at INFO and
+in the JSONL sink by default. Full plaintext capture requires the explicit
+`log_credentials: true` setting or `--log-credentials` flag and is logged only at
+DEBUG.
+
+> The Evil Twin module is not passive. Use it only on networks you own or are
+> explicitly authorized to test, and keep the engagement scope in the
+> `allowlist`.
+
 ---
 
 ## CLI reference
@@ -454,6 +555,7 @@ instead.
 | `netaresenal dashboard` | Live `rich` view of recent alerts from SQLite. `--db`, `--refresh`. |
 | `netaresenal interfaces` | List physical and USB-backed interfaces with addresses and adapter names. `--all` includes loopback/Docker/virtual interfaces. |
 | `netaresenal monitor-mode <iface>` | Enter monitor mode on a wireless interface (`--off` to revert, `--status` to report). Rebinds RTL8188EUS adapters to the `8188eu` driver first. Needs root. |
+| `netaresenal evil-twin` | Evil Twin orchestration from a monitor adapter plus a second AP adapter. `--dry-run`, `--strategy`, `--no-xterm`, `--json`. |
 | `netaresenal providers` | List every LLM provider. `--check` tests all configured API keys and endpoints; `--json`, `--strict`. |
 | `netaresenal version` | Print the version. |
 
@@ -465,6 +567,7 @@ Useful examples:
 netaresenal shell
 netaresenal doctor
 netaresenal interfaces
+netaresenal evil-twin --dry-run
 netaresenal providers --check
 netaresenal replay tests/fixtures/sample_packets.json --mock-llm
 netaresenal replay capture.pcap --no-llm --json > events.json
@@ -501,7 +604,7 @@ working. Run `help` inside the shell for the live list; this is the reference.
 | `packets` | `packets [seconds]` | Short live packet feed (default 10s). |
 | `interfaces` | `interfaces` | Physical/USB interfaces with addresses, mode, and default flag. |
 | `providers` | `providers [check]` | Provider table; `check` tests every key and endpoint. |
-| `wifi` | `wifi status\|setup [driver ...\|monitor on\|off]\|install\|scan [s]\|list\|target <n>\|kick [n]\|handshake [s]\|wpscrack [wordlist]\|pcap [s]\|channel <n>\|restore` | Adapter/driver setup, AP scans, deauth, handshake capture/cracking, and pcaps. |
+| `wifi` | `wifi status\|setup [driver ...\|monitor on\|off]\|install\|scan [s]\|list\|target <bssid\|ssid\|n>\|kick [n]\|handshake [s]\|wpscrack [wordlist]\|eviltwins [status\|dry-run\|start]\|pcap [s]\|channel <n>\|restore` | Adapter/driver setup, AP scans, deauth, handshake capture/cracking, authorized Evil Twin, and pcaps. |
 | `validate` | `validate` | Offline config/rule/capture validation. |
 | `doctor` | `doctor` | Host tool and capture-permission check. |
 | `alert` | `alert test [low\|medium\|high\|critical]` | Send a synthetic alert through configured channels. |
@@ -515,8 +618,9 @@ Supported `set` keys include `capture.interface`, `capture.bpf`,
 `capture.window`, `capture.buffer`, `detection.cooldown`,
 `detection.thresholds.*`, `llm.provider`, `llm.model`, `llm.base_url`,
 `llm.api_key`, `llm.enabled`, `llm.min_severity`, `llm.timeout`,
-`alerts.min_severity`, `alerts.channels`, `storage.db`, `storage.jsonl`, and
-`ui.theme`. `Tab` completes these keys and their values where possible.
+`alerts.min_severity`, `alerts.channels`, `storage.db`, `storage.jsonl`,
+`ui.theme`, and `evil_twin.*` core settings. `Tab` completes these keys and
+their values where possible.
 
 Available themes: `default` (cyan accents), `dark`, `light`, `mono`, and
 `cyber`. The choice is stored in `config.yaml` under `ui.theme` and applies to
@@ -628,6 +732,17 @@ Provider wire formats:
 | `storage` | `db_path` | `data/netaresenal.db` | SQLite path. |
 | `storage` | `jsonl_path` | `data/events.jsonl` | Raw event JSONL path. |
 | `ui` | `theme` | `default` | Terminal theme: `default`, `dark`, `light`, `mono`, or `cyber`. |
+| `evil_twin` | `authorized` | `false` | Deprecated and ignored; kept so older config files still load. |
+| `evil_twin` | `monitor_interface` / `ap_interface` | empty | Two different adapters: monitor for deauth, managed for the rogue AP. Empty values are auto-detected. |
+| `evil_twin` | `target` | empty | Target `bssid`, `ssid`, and `channel`. In the shell the selected scan result is used automatically. |
+| `evil_twin` | `allowlist` | empty | BSSID/SSID scope warning list. |
+| `evil_twin` | `strategy` | `both` | `pmkid_first`, `evil_twin_only`, or `both`. |
+| `evil_twin` | `portal` | `10.0.0.1/24` | Portal IP/port, DHCP range, lease time, and server name. |
+| `evil_twin` | `hostapd` | personal | Binary/security mode, SSID, channel, country, decoy passphrase, mana options. |
+| `evil_twin` | `deauth` | continuous | Count, interval, and optional target client. |
+| `evil_twin` | `timeouts` | 20-300s | Hard deadlines for AP, association, portal, and credential waits. |
+| `evil_twin` | `log_credentials` | `false` | Explicit opt-in for plaintext credentials (DEBUG/sink). |
+| `evil_twin` | `output_dir` / `result_path` | `captures/evil_twin`, `data/evil_twin.jsonl` | Session logs and result sink. |
 
 ### `config/detection_rules.json`
 
@@ -980,7 +1095,7 @@ override config thresholds, so check both files.
 
 ## Security and privacy
 
-- netaresenal is **passive**: it does not inject, block, or modify traffic.
+- netaresenal is **passive by default**: it does not inject, block, or modify traffic. The optional `evil_twin` module is an explicit, authorization-gated active test and does inject deauth frames and AP/DHCP/firewall configuration.
 - Only packet metadata and derived features are stored. Payload bytes are not
   persisted. Event features may include DNS names and IP addresses.
 - Secrets live in `.env` (mode `0600`) and are excluded from YAML serialization,
@@ -1023,12 +1138,13 @@ Read [SECURITY.md](SECURITY.md) for reporting and hardening guidance.
 │   ├── replay.py
 │   ├── errors.py
 │   ├── config/{loader,models,display}.py
-│   ├── capture/{tshark_runner,packet_parser,interfaces,network}.py
+│   ├── capture/{tshark_runner,packet_parser,interfaces,network,wifi_toolkit}.py
+│   ├── evil_twin/{state,process,configs,portal,pmkid,orchestrator,models}.py
 │   ├── analysis/{flows,traffic,review}.py
 │   ├── detectors/{base,port_scan,dns_tunnel,arp_spoof,traffic_spike,wifi_deauth,router_admin,beaconing,registry}.py
 │   ├── llm/{base,ollama_client,openai_client,anthropic_client,prompts,providers}.py
 │   ├── alerts/{base,telegram,discord,desktop}.py
-│   ├── storage/{db,events}.py
+│   ├── storage/{db,events,evil_twin}.py
 │   ├── shell/{commands,completer,context,shell}.py
 │   ├── ui/{dashboard,theme}.py
 │   └── utils/logger.py

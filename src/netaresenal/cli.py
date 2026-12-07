@@ -19,6 +19,7 @@ from rich.table import Table
 from . import __version__
 from .alerts import build_channels, build_test_alert
 from .alerts.desktop import DesktopChannel
+from .capture import wifi_toolkit
 from .capture.interfaces import list_interfaces
 from .capture.network import (
     default_gateway,
@@ -38,14 +39,21 @@ from .config.loader import (
     resolve_storage_path,
     write_config,
 )
-from .config.models import AppConfig, Severity, UITheme, severity_rank
+from .config.models import AppConfig, EvilTwinStrategy, Severity, UITheme, severity_rank
 from .detectors.registry import DetectorRegistry
 from .errors import ConfigError, NetaresenalError
+from .evil_twin import (
+    EvilTwinOptions,
+    EvilTwinOrchestrator,
+    EvilTwinResult,
+    autodetect_interfaces,
+)
 from .llm import PROVIDERS, build_llm_client
 from .llm.diagnostics import ProviderCheck, check_all_providers
 from .main import run_monitor
 from .replay import replay_file
 from .shell import Shell
+from .storage.evil_twin import EvilTwinStore
 from .ui.dashboard import run_dashboard
 from .ui.theme import apply_theme, resolve_theme, theme_names
 
@@ -724,6 +732,148 @@ def doctor(
 
     if missing_required:
         raise typer.Exit(1)
+
+
+@app.command("evil-twin")
+def evil_twin_command(
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Validate adapters, config, and tools without starting the AP.",
+    ),
+    monitor_interface: str | None = typer.Option(
+        None, "--monitor-interface", help="Monitor-mode adapter for recon and deauth."
+    ),
+    ap_interface: str | None = typer.Option(
+        None, "--ap-interface", help="Second adapter used for the rogue AP."
+    ),
+    bssid: str | None = typer.Option(None, "--bssid", help="Target AP BSSID."),
+    ssid: str | None = typer.Option(None, "--ssid", help="Target AP SSID."),
+    channel: int | None = typer.Option(None, "--channel", min=1, max=196, help="Target channel."),
+    strategy: EvilTwinStrategy | None = typer.Option(
+        None,
+        "--strategy",
+        help="pmkid_first, evil_twin_only, or both.",
+    ),
+    log_credentials: bool = typer.Option(
+        False,
+        "--log-credentials",
+        help="Store the full portal credential and log it at DEBUG (explicit opt-in).",
+    ),
+    no_xterm: bool = typer.Option(
+        False,
+        "--no-xterm",
+        help="Do not open live xterm windows for hostapd/dnsmasq/aireplay-ng/hcxdumptool.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit a machine-readable summary."),
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to config.yaml."),
+    env_file: Path | None = typer.Option(None, "--env-file", help="Path to .env."),
+) -> None:
+    """Run an Evil Twin session from an external terminal.
+
+    Only test networks you own or are explicitly authorized to assess. The
+    command drives hostapd/hostapd-mana, dnsmasq, aireplay-ng, and iptables;
+    tool output is shown live in xterm windows. Missing adapters are detected
+    automatically, and with no target given it scans for one and uses the
+    strongest AP.
+    """
+
+    store: EvilTwinStore | None = None
+    try:
+        cfg = load_config(config, env_file)
+        apply_theme(console, cfg.ui.theme.value)
+        if not bssid and not ssid:
+            detected_monitor, _ = autodetect_interfaces("", "")
+            scan_interface = (
+                monitor_interface
+                or cfg.evil_twin.monitor_interface
+                or detected_monitor
+                or cfg.capture.interface
+            )
+            info = interface_wireless_info(scan_interface)
+            if info["wireless"] and info["monitor_mode"]:
+                seconds = wifi_toolkit.DEFAULT_SCAN_SECONDS
+                console.print(
+                    f"[dim]no target given; scanning {scan_interface} for "
+                    f"{seconds}s...[/dim]"
+                )
+                aps, error = wifi_toolkit.scan(
+                    scan_interface, seconds=seconds, popup=False
+                )
+                if error:
+                    console.print(f"[warning]{error}[/warning]")
+                else:
+                    detected = wifi_toolkit.strongest_ap(aps)
+                    if detected is not None:
+                        bssid = str(detected.get("bssid") or "") or None
+                        ssid = str(detected.get("ssid") or "") or None
+                        detected_channel = detected.get("channel")
+                        if isinstance(detected_channel, int):
+                            channel = detected_channel
+                        console.print(
+                            f"[success]target: {ssid} ({bssid}) "
+                            f"channel {channel}[/success]"
+                        )
+        options = EvilTwinOptions(
+            dry_run=dry_run,
+            monitor_interface=monitor_interface,
+            ap_interface=ap_interface,
+            bssid=bssid,
+            ssid=ssid,
+            channel=channel,
+            strategy=strategy,
+            log_credentials=True if log_credentials else None,
+            open_xterm=False if no_xterm else None,
+        )
+        orchestrator = EvilTwinOrchestrator(cfg, options=options)
+
+        if dry_run:
+            result = orchestrator.dry_run()
+            _print_evil_twin_result(result, as_json=as_json)
+            if result.issues:
+                raise typer.Exit(1)
+            return
+
+        store = EvilTwinStore(resolve_storage_path(cfg.evil_twin.result_path))
+        orchestrator = EvilTwinOrchestrator(cfg, options=options, store=store)
+        result = orchestrator.run()
+        _print_evil_twin_result(result, as_json=as_json)
+    except NetaresenalError as exc:
+        _fail(exc)
+    finally:
+        if store is not None:
+            store.close()
+
+
+def _print_evil_twin_result(result: EvilTwinResult, *, as_json: bool) -> None:
+    """Render an Evil Twin result without ever printing a captured secret."""
+
+    if as_json:
+        payload = {
+            "state": result.state.value,
+            "message": result.message,
+            "session_dir": str(result.session_dir) if result.session_dir else None,
+            "credentials_captured": result.credentials_captured,
+            "pmkid_path": str(result.pmkid_path) if result.pmkid_path else None,
+            "issues": list(result.issues),
+            "error": result.error,
+        }
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    style = "error" if result.state.value == "error" else "success"
+    console.print(f"[{style}]evil-twin: {result.message}[/{style}]")
+    if result.session_dir is not None:
+        console.print(f"session: {result.session_dir}")
+    if result.credentials_captured:
+        console.print(
+            f"credentials captured: {result.credentials_captured} "
+            "(plaintext is only written when --log-credentials is set)"
+        )
+    if result.pmkid_path is not None:
+        console.print(f"PMKID artifact: {result.pmkid_path}")
+    for issue in result.issues:
+        console.print(f"[warning]- {issue}[/warning]")
 
 
 @app.command("version")

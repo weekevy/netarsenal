@@ -79,6 +79,21 @@ class UITheme(StrEnum):
     CYBER = "cyber"
 
 
+class EvilTwinStrategy(StrEnum):
+    """Capture strategy for an Evil Twin session."""
+
+    PMKID_FIRST = "pmkid_first"
+    EVIL_TWIN_ONLY = "evil_twin_only"
+    BOTH = "both"
+
+
+class WpaMode(StrEnum):
+    """Rogue AP security mode."""
+
+    PERSONAL = "personal"
+    ENTERPRISE = "enterprise"
+
+
 class CaptureConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -177,6 +192,132 @@ class UIConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     theme: UITheme = UITheme.DEFAULT
+
+
+class EvilTwinTarget(BaseModel):
+    """Access point selected as the Evil Twin target."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    bssid: str = ""
+    ssid: str = ""
+    channel: int = Field(default=0, ge=0, le=196)
+
+
+class EvilTwinAllowlist(BaseModel):
+    """Optional identifiers the operator has explicitly authorized."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    bssids: list[str] = Field(default_factory=list)
+    ssids: list[str] = Field(default_factory=list)
+
+
+class EvilTwinPortalConfig(BaseModel):
+    """Captive portal and DHCP settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ip: str = "10.0.0.1"
+    netmask: int = Field(default=24, ge=8, le=30)
+    port: int = Field(default=80, ge=1, le=65535)
+    dhcp_start: str = "10.0.0.10"
+    dhcp_end: str = "10.0.0.100"
+    lease_time: str = "1h"
+    server_name: str = "Free Wi-Fi"
+
+
+class EvilTwinHostapdConfig(BaseModel):
+    """hostapd / hostapd-mana settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    binary: str = "hostapd"
+    wpa_mode: WpaMode = WpaMode.PERSONAL
+    ssid: str = "Free Wi-Fi"
+    channel: int = Field(default=6, ge=1, le=196)
+    hw_mode: str = "g"
+    country_code: str = "US"
+    wpa_passphrase: str = "netaresenal-decoy"
+    mana_wpe: bool = True
+    mana_credout: str = ""
+
+
+class EvilTwinDeauthConfig(BaseModel):
+    """aireplay-ng deauthentication loop settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    count: int = Field(default=0, ge=0)
+    interval_seconds: float = Field(default=5.0, gt=0, le=3600)
+    target_client: str = ""
+
+
+class EvilTwinTimeouts(BaseModel):
+    """Hard deadlines for each event-driven wait."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ap_up_seconds: float = Field(default=20.0, gt=0, le=600)
+    client_assoc_seconds: float = Field(default=120.0, gt=0, le=3600)
+    portal_active_seconds: float = Field(default=30.0, gt=0, le=600)
+    credential_seconds: float = Field(default=300.0, gt=0, le=3600)
+
+
+class EvilTwinHcxdumptoolConfig(BaseModel):
+    """Optional PMKID capture settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    binary: str = "hcxdumptool"
+    args: list[str] = Field(default_factory=list)
+    timeout_seconds: float = Field(default=60.0, gt=0, le=3600)
+
+
+class EvilTwinConfig(BaseModel):
+    """Configuration for the Evil Twin orchestration module.
+
+    The orchestrator starts with whatever adapters and target it is given,
+    auto-detecting missing adapters and falling back to the configured hostapd
+    SSID/channel when no target is set. Only test networks you own or are
+    explicitly authorized to assess.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Kept for backward compatibility with existing config files; it is no
+    # longer enforced.
+    authorized: bool = False
+    monitor_interface: str = ""
+    ap_interface: str = ""
+    target: EvilTwinTarget = Field(default_factory=EvilTwinTarget)
+    allowlist: EvilTwinAllowlist = Field(default_factory=EvilTwinAllowlist)
+    strategy: EvilTwinStrategy = EvilTwinStrategy.BOTH
+    portal: EvilTwinPortalConfig = Field(default_factory=EvilTwinPortalConfig)
+    hostapd: EvilTwinHostapdConfig = Field(default_factory=EvilTwinHostapdConfig)
+    deauth: EvilTwinDeauthConfig = Field(default_factory=EvilTwinDeauthConfig)
+    timeouts: EvilTwinTimeouts = Field(default_factory=EvilTwinTimeouts)
+    hcxdumptool: EvilTwinHcxdumptoolConfig = Field(default_factory=EvilTwinHcxdumptoolConfig)
+    ip_binary: str = "ip"
+    iw_binary: str = "iw"
+    dnsmasq_binary: str = "dnsmasq"
+    aireplay_binary: str = "aireplay-ng"
+    iptables_binary: str = "iptables"
+    log_credentials: bool = False
+    stop_after_capture: bool = True
+    open_xterm: bool = True
+    output_dir: str = "captures/evil_twin"
+    result_path: str = "data/evil_twin.jsonl"
+
+    def hostapd_binary(self) -> str:
+        """Return the hostapd binary for the selected security mode."""
+
+        if self.hostapd.wpa_mode is WpaMode.ENTERPRISE and self.hostapd.binary in {
+            "",
+            "hostapd",
+        }:
+            return "hostapd-mana"
+        return self.hostapd.binary or "hostapd"
 
 
 class Secrets(BaseModel):
@@ -324,6 +465,7 @@ class AppConfig(BaseModel):
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     ui: UIConfig = Field(default_factory=UIConfig)
+    evil_twin: EvilTwinConfig = Field(default_factory=EvilTwinConfig)
     secrets: Secrets = Field(default_factory=Secrets, exclude=True)
 
     def missing_required_settings(self) -> list[str]:

@@ -22,7 +22,17 @@ class Command:
     subcommands: dict[str, str] = field(default_factory=dict)
 
 
-SECTIONS = ("capture", "detection", "llm", "alerts", "storage", "ui", "secrets", "all")
+SECTIONS = (
+    "capture",
+    "detection",
+    "llm",
+    "alerts",
+    "storage",
+    "ui",
+    "evil_twin",
+    "secrets",
+    "all",
+)
 
 COMMAND_TABLE: tuple[Command, ...] = (
     Command("help", "Show this help, or help for one command.", "help [command]"),
@@ -70,13 +80,14 @@ COMMAND_TABLE: tuple[Command, ...] = (
     Command(
         "wifi",
         "Monitor-mode control and access-point scanning.",
-        "wifi [status|setup|install|scan [s]|wpscrack [wordlist]]",
+        "wifi [status|setup|install|scan [s]|eviltwins [status|dry-run|start]|wpscrack [wordlist]]",
         subcommands={
             "status": "report the wireless mode",
             "setup": "adapter, driver, and monitor-mode settings",
             "install": "list missing tools and install hints",
             "scan": "scan for nearby networks in an xterm window",
             "wpscrack": "capture a handshake and crack it",
+            "eviltwins": "authorized Evil Twin AP and captive portal",
         },
     ),
     Command("validate", "Validate configuration, rules, and capture (offline).", "validate"),
@@ -172,7 +183,7 @@ DIRECTORY_TABLE: tuple[Directory, ...] = (
                 "Select an access point from the last scan.",
                 "wifi",
                 ("target",),
-                usage="target <n>",
+                usage="target <bssid|ssid|n>",
             ),
             ModuleCommand(
                 "kick",
@@ -194,6 +205,22 @@ DIRECTORY_TABLE: tuple[Directory, ...] = (
                 "wifi",
                 ("wpscrack",),
                 usage="wpscrack [wordlist]",
+            ),
+            ModuleCommand(
+                "eviltwins",
+                "Evil Twin AP, deauth, and captive portal.",
+                "wifi",
+                ("eviltwins",),
+                usage=(
+                    "eviltwins status|dry-run|start "
+                    "[--monitor IFACE] [--ap IFACE] [--bssid BSSID] "
+                    "[--ssid SSID] [--channel N] [--strategy ...]"
+                ),
+                subcommands={
+                    "status": "show the configured target and last result",
+                    "dry-run": "validate adapters, tools, and target",
+                    "start": "run the session",
+                },
             ),
             ModuleCommand(
                 "pcap",

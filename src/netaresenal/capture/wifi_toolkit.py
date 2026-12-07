@@ -18,11 +18,13 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from ..utils.env import env
 from .network import (
@@ -44,12 +46,18 @@ DEFAULT_DEAUTH_COUNT = 20
 DEFAULT_HANDSHAKE_SECONDS = 60
 DEFAULT_PCAP_SECONDS = 30
 
-XTERM_COLUMNS = 110
-XTERM_ROWS = 32
+# Medium, right-docked tool window. The geometry is clamped to the screen in
+# ``xterm_geometry`` so it never grows past these values on large displays.
+XTERM_COLUMNS = 100
+XTERM_ROWS = 30
 XTERM_FONT = "Monospace"
-XTERM_FONT_SIZE = 14
-XTERM_RIGHT_MARGIN = 30
-XTERM_TOP_MARGIN = 40
+XTERM_FONT_SIZE = 13
+XTERM_RIGHT_MARGIN = 40
+XTERM_TOP_MARGIN = 60
+# Keep the window open after the tool exits so its output is always readable.
+XTERM_HOLD_SECONDS = 8
+
+_FONT_SPEC_RE = re.compile(r"^(?P<family>.+?)(?:\s+(?P<size>\d+(?:\.\d+)?))?$")
 
 _REQUIRED_TOOLS = (
     "ip",
@@ -322,16 +330,89 @@ def _screen_size() -> tuple[int, int]:
 
 
 def xterm_geometry() -> str:
-    """Return a large xterm geometry docked to the right edge of the screen.
+    """Return a medium xterm geometry docked to the right edge of the screen.
 
     X11 treats negative offsets as measured from the right/bottom edge, so
-    ``-30+40`` keeps the window on the right no matter the actual pixel width.
+    ``-40+60`` keeps the window on the right no matter the actual pixel width.
     """
 
     width, height = _screen_size()
-    columns = max(90, min(XTERM_COLUMNS, width // 10))
-    rows = max(24, min(XTERM_ROWS, height // 20))
+    columns = max(80, min(XTERM_COLUMNS, width // 12))
+    rows = max(22, min(XTERM_ROWS, height // 24))
     return f"{columns}x{rows}-{XTERM_RIGHT_MARGIN}+{XTERM_TOP_MARGIN}"
+
+
+def _quiet_output(command: list[str], *, timeout: int = 5) -> str:
+    """Run a best-effort probe and return its trimmed stdout."""
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (result.stdout or "").strip()
+
+
+def _parse_font_spec(value: str) -> tuple[str | None, int | None]:
+    """Split ``"Ubuntu Mono 13"`` into ``("Ubuntu Mono", 13)``."""
+
+    cleaned = value.strip().strip("'\"").strip()
+    if not cleaned:
+        return None, None
+    match = _FONT_SPEC_RE.match(cleaned)
+    if match is None:
+        return cleaned, None
+    family = match.group("family").strip()
+    size_text = match.group("size")
+    size = int(float(size_text)) if size_text else None
+    return (family or None), size
+
+
+def xterm_font() -> tuple[str, int]:
+    """Return the xterm font, matching the desktop monospace font.
+
+    Resolution order: ``NETARESENAL_WIFI_XTERM_FONT``, X resources, the GNOME
+    monospace font, then fontconfig's default monospace family. A value such as
+    ``"JetBrains Mono 12"`` sets both the family and the size.
+    """
+
+    override = env("WIFI_XTERM_FONT")
+    if override:
+        family, size = _parse_font_spec(override)
+        if family:
+            return family, size or XTERM_FONT_SIZE
+
+    xrdb = _find_tool("xrdb")
+    if xrdb is not None:
+        resources = _quiet_output([xrdb, "-query"])
+        for key in ("XTerm*faceName", "*faceName", "XTerm.VT100.faceName"):
+            match = re.search(rf"^{re.escape(key)}:\s*(.+)$", resources, re.MULTILINE)
+            if match:
+                family, size = _parse_font_spec(match.group(1))
+                if family:
+                    return family, size or XTERM_FONT_SIZE
+
+    gsettings = _find_tool("gsettings")
+    if gsettings is not None:
+        value = _quiet_output(
+            [gsettings, "get", "org.gnome.desktop.interface", "monospace-font-name"]
+        )
+        family, size = _parse_font_spec(value)
+        if family:
+            return family, size or XTERM_FONT_SIZE
+
+    fc_match = _find_tool("fc-match")
+    if fc_match is not None:
+        family = _quiet_output([fc_match, "-f", "%{family[0]}", "monospace"])
+        if family:
+            return family, XTERM_FONT_SIZE
+
+    return XTERM_FONT, XTERM_FONT_SIZE
 
 
 def _sudo_command(command: list[str]) -> str:
@@ -345,6 +426,7 @@ def _xterm_command(title: str, script: str) -> list[str] | None:
     xterm = _find_tool("xterm")
     if xterm is None:
         return None
+    family, size = xterm_font()
     return [
         xterm,
         "-title",
@@ -352,14 +434,58 @@ def _xterm_command(title: str, script: str) -> list[str] | None:
         "-geometry",
         xterm_geometry(),
         "-fa",
-        XTERM_FONT,
+        family,
         "-fs",
-        str(XTERM_FONT_SIZE),
+        str(size),
         "-e",
         "bash",
-        "-lc",
+        "-c",
         script,
     ]
+
+
+def _xterm_script(
+    command: str,
+    log_path: Path | None = None,
+    *,
+    hold: int = XTERM_HOLD_SECONDS,
+) -> str:
+    """Wrap a shell command so output is tee'd and stays visible.
+
+    The trailing ``read`` keeps the window open after the tool exits. Without
+    it, airodump-ng, aireplay-ng, and aircrack-ng often print their final
+    status and exit immediately, so the window closes before it can be read.
+    """
+
+    lines = ["set -o pipefail"]
+    if log_path is not None:
+        lines.append(f"{command} 2>&1 | tee {shlex.quote(str(log_path))}")
+        lines.append("status=${PIPESTATUS[0]}")
+    else:
+        lines.append(command)
+        lines.append("status=$?")
+    lines.append("echo")
+    lines.append(
+        f'echo "[netaresenal] exit $status - closing in {hold}s '
+        '(press Enter to close now)."'
+    )
+    lines.append(f"read -r -t {hold} _ || true")
+    lines.append("exit $status")
+    return "\n".join(lines)
+
+
+def _terminate_tree(process: subprocess.Popen[Any]) -> None:
+    """Terminate xterm and every child in its own process group."""
+
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=5)
+    if process.poll() is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=5)
 
 
 def _run_in_xterm(
@@ -382,7 +508,10 @@ def _run_in_xterm(
         return None
     try:
         process = subprocess.Popen(
-            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
     except OSError:
         return None
@@ -390,9 +519,7 @@ def _run_in_xterm(
     try:
         returncode = process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        process.terminate()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=5)
+        _terminate_tree(process)
         returncode = -1
 
     output = ""
@@ -439,17 +566,18 @@ def _scan_with_xterm(
         ]
     )
     # Start the timer after sudo so a password prompt does not eat scan time.
-    # tee keeps errors visible in the window and readable if it closes early.
-    script = (
-        f"{scan_command} 2> >(tee {shlex.quote(str(error_log))} >&2); sleep 1"
-    )
+    # tee keeps both stdout and stderr visible and readable if the window closes.
+    script = _xterm_script(scan_command, error_log)
     command = _xterm_command("netaresenal - airodump-ng scan", script)
     if command is None:
         return None
 
     try:
         process = subprocess.Popen(
-            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
     except OSError:
         return None
@@ -457,9 +585,7 @@ def _scan_with_xterm(
     try:
         process.wait(timeout=seconds + 120)
     except subprocess.TimeoutExpired:
-        process.terminate()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=5)
+        _terminate_tree(process)
 
     csv_path = Path(f"{prefix}-01.csv")
     if not csv_path.exists():
@@ -511,6 +637,19 @@ def scan(
     return passive_scan(interface, seconds=seconds, output_dir=str(directory))
 
 
+def strongest_ap(aps: list[dict[str, object]]) -> dict[str, object] | None:
+    """Return the access point with the strongest signal, if any."""
+
+    if not aps:
+        return None
+
+    def signal_value(ap: dict[str, object]) -> float:
+        value = ap.get("signal")
+        return float(value) if isinstance(value, (int, float)) else float("-inf")
+
+    return max(aps, key=signal_value)
+
+
 def deauth(
     interface: str,
     bssid: str,
@@ -535,11 +674,7 @@ def deauth(
         directory = output_dir()
         directory.mkdir(parents=True, exist_ok=True)
         log_path = directory / f".deauth_{_timestamp()}.log"
-        script = (
-            f"exec > >(tee {shlex.quote(str(log_path))}) 2>&1\n"
-            f"{_sudo_command(command)}\n"
-            "sleep 2"
-        )
+        script = _xterm_script(_sudo_command(command), log_path)
         result = _run_in_xterm(
             "netaresenal - aireplay-ng deauth",
             script,
@@ -603,11 +738,7 @@ def _capture(
         scan = _sudo_command(
             ["timeout", "-s", "INT", str(max(1, seconds)), *command]
         )
-        script = (
-            f"exec > >(tee {shlex.quote(str(log_path))}) 2>&1\n"
-            f"{scan} &\n"
-            "AIRODUMP_PID=$!\n"
-        )
+        body = [f"{scan} &", "AIRODUMP_PID=$!"]
         if deauth_clients:
             aireplay = _find_tool("aireplay-ng")
             if aireplay is None:
@@ -615,8 +746,9 @@ def _capture(
             deauth_command = _sudo_command(
                 [aireplay, "--deauth", "10", "-a", bssid, interface]
             )
-            script += f"sleep 3\n{deauth_command}\n"
-        script += "wait $AIRODUMP_PID\nsleep 1\n"
+            body.extend(["sleep 3", deauth_command])
+        body.append("wait $AIRODUMP_PID")
+        script = _xterm_script("{\n" + "\n".join(body) + "\n}", log_path)
         result = _run_in_xterm(
             f"netaresenal - airodump-ng {label}",
             script,
@@ -771,11 +903,7 @@ def crack(
 
     output: str | None = None
     if xterm_available():
-        script = (
-            f"exec > >(tee {shlex.quote(str(log_path))}) 2>&1\n"
-            f"{_sudo_command(command)}\n"
-            "sleep 2\n"
-        )
+        script = _xterm_script(_sudo_command(command), log_path)
         result = _run_in_xterm(
             "netaresenal - aircrack-ng",
             script,

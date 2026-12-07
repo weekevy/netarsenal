@@ -38,6 +38,14 @@ _KEY_MAP: dict[str, tuple[str, str]] = {
     "storage.db": ("storage", "db_path"),
     "storage.jsonl": ("storage", "jsonl_path"),
     "ui.theme": ("ui", "theme"),
+    "evil_twin.authorized": ("evil_twin", "authorized"),
+    "evil_twin.monitor_interface": ("evil_twin", "monitor_interface"),
+    "evil_twin.ap_interface": ("evil_twin", "ap_interface"),
+    "evil_twin.strategy": ("evil_twin", "strategy"),
+    "evil_twin.log_credentials": ("evil_twin", "log_credentials"),
+    "evil_twin.open_xterm": ("evil_twin", "open_xterm"),
+    "evil_twin.result_path": ("evil_twin", "result_path"),
+    "evil_twin.output_dir": ("evil_twin", "output_dir"),
 }
 
 THRESHOLD_PREFIX = "detection.thresholds."

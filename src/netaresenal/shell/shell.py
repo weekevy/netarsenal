@@ -48,14 +48,22 @@ from ..config.models import (
     KNOWN_CHANNELS,
     KNOWN_DETECTORS,
     AppConfig,
+    EvilTwinStrategy,
     Severity,
     severity_rank,
 )
 from ..errors import NetaresenalError
+from ..evil_twin import (
+    EvilTwinOptions,
+    EvilTwinOrchestrator,
+    EvilTwinResult,
+    autodetect_interfaces,
+)
 from ..llm.diagnostics import check_all_providers
 from ..llm.providers import PROVIDERS, provider_info
 from ..replay import replay_file
 from ..storage.db import Database
+from ..storage.evil_twin import EvilTwinStore
 from ..ui.theme import apply_theme
 from .commands import (
     DIRECTORY_TABLE,
@@ -134,6 +142,7 @@ class Shell:
         self._wifi_handshake_bssid: str | None = None
         self._wifi_nm_state = "unknown"
         self._wifi_monitor_active = False
+        self._evil_twin_result: EvilTwinResult | None = None
 
     # -- output helpers ----------------------------------------------------
     def _write(self, text: str = "") -> None:
@@ -971,7 +980,9 @@ class Shell:
 
     def _wifi_target_or_error(self) -> dict[str, object] | None:
         if self._wifi_target is None:
-            self._error("no target selected; run `scan`, then `target <n>`")
+            self._error(
+                "no target selected; run `scan`, then `target <bssid>` or `target <ssid>`"
+            )
             return None
         return self._wifi_target
 
@@ -982,33 +993,33 @@ class Shell:
         if reset_target:
             self._wifi_target = None
         table = Table(title="Access points", box=None)
-        table.add_column("#", justify="right")
         table.add_column("SSID")
         table.add_column("BSSID")
         table.add_column("Channel", justify="right")
         table.add_column("Signal", justify="right")
-        for index, ap in enumerate(aps, start=1):
+        for ap in aps:
             signal = (
                 f"{ap['signal']:.0f} dBm"
                 if isinstance(ap.get("signal"), (int, float))
                 else "-"
             )
             table.add_row(
-                Text(str(index)),
                 Text(str(ap.get("ssid") or "<hidden>")),
                 Text(str(ap.get("bssid") or "")),
                 Text(str(ap.get("channel") or "-")),
                 Text(signal),
             )
         self._print(table)
-        self._print(Text("select one with `target <n>`", style="dim"))
+        self._print(
+            Text("select one with `target <bssid>` or `target <ssid>`", style="dim")
+        )
 
     def command_wifi(self, args: list[str]) -> None:
         if not args:
             self._print(
                 "usage: wifi status|setup [driver|monitor]|install|scan [s]|list|"
-                "target <n>|kick [n]|handshake [s]|wpscrack [wordlist]|pcap [s]|"
-                "channel <n>|restore"
+                "target <bssid|ssid|n>|kick [n]|handshake [s]|wpscrack [wordlist]|"
+                "eviltwins [status|dry-run|start]|pcap [s]|channel <n>|restore"
             )
             return
 
@@ -1146,24 +1157,42 @@ class Shell:
             self._wifi_show_aps(self._wifi_aps, reset_target=False)
         elif sub == "target":
             if not rest:
-                self._print("usage: wifi target <n>")
+                self._print("usage: wifi target <bssid|ssid|n>")
                 return
             if not self._wifi_aps:
                 self._error("no scan results yet; run `scan` first")
                 return
+            selector = " ".join(rest).strip()
+            target: dict[str, object] | None = None
             try:
-                index = int(rest[0])
+                index = int(selector)
             except ValueError:
-                self._error(f"invalid target {rest[0]!r}")
-                return
-            if not 1 <= index <= len(self._wifi_aps):
-                self._error(f"target must be between 1 and {len(self._wifi_aps)}")
-                return
-            self._wifi_target = self._wifi_aps[index - 1]
+                index = None
+            if index is not None:
+                if not 1 <= index <= len(self._wifi_aps):
+                    self._error(f"target must be between 1 and {len(self._wifi_aps)}")
+                    return
+                target = self._wifi_aps[index - 1]
+            else:
+                needle = selector.lower()
+                matches = [
+                    ap
+                    for ap in self._wifi_aps
+                    if str(ap.get("bssid") or "").lower() == needle
+                    or str(ap.get("ssid") or "").lower() == needle
+                ]
+                if not matches:
+                    self._error(f"no access point matches {selector!r}")
+                    return
+                if len(matches) > 1:
+                    self._error("multiple access points match; use the BSSID")
+                    return
+                target = matches[0]
+            self._wifi_target = target
             self._ok(
-                f"target: {self._wifi_target.get('ssid')} "
-                f"({self._wifi_target.get('bssid')}) "
-                f"channel {self._wifi_target.get('channel')}"
+                f"target: {target.get('ssid')} "
+                f"({target.get('bssid')}) "
+                f"channel {target.get('channel')}"
             )
         elif sub in {"kick", "deauth"}:
             target = self._wifi_target_or_error()
@@ -1242,6 +1271,8 @@ class Shell:
             ok, message, log_path = wifi_toolkit.crack(path, wordlist, bssid)
             (self._ok if ok else self._error)(message)
             self._print(Text(f"log: {log_path}", style="dim"))
+        elif sub in {"eviltwins", "evil-twin", "evil_twin", "eviltwin"}:
+            self._wifi_evil_twins(rest)
         elif sub in {"pcap", "dump"}:
             target = self._wifi_target_or_error()
             if target is None:
@@ -1279,6 +1310,245 @@ class Shell:
             self._ok(message)
         else:
             self._error(f"unknown wifi subcommand {sub!r}")
+
+    # -- evil twin ---------------------------------------------------------
+    def _wifi_evil_twins(self, args: list[str]) -> None:
+        """Run or inspect an Evil Twin session from the shell."""
+
+        action = args[0].lower() if args else "status"
+        rest = args[1:]
+        if action in {"status", "show"}:
+            self._wifi_evil_twin_status()
+            return
+        if action not in {"start", "run", "dry-run", "dryrun", "check"}:
+            self._print(
+                "usage: eviltwins status|dry-run|start "
+                "[--monitor IFACE] [--ap IFACE] "
+                "[--bssid BSSID] [--ssid SSID] [--channel N] "
+                "[--strategy pmkid_first|evil_twin_only|both] "
+                "[--no-xterm] [--log-credentials]"
+            )
+            return
+
+        options = self._wifi_evil_twin_options(rest)
+        if options is None:
+            return
+        self._wifi_evil_twin_resolve_target(options)
+        dry_run = action in {"dry-run", "dryrun", "check"}
+        if dry_run:
+            orchestrator = EvilTwinOrchestrator(self.ctx.config, options=options)
+            result = orchestrator.dry_run()
+            self._evil_twin_result = result
+            self._wifi_evil_twin_result(result)
+            return
+
+        def on_state(state: object, detail: str) -> None:
+            message = f"evil-twin: {getattr(state, 'value', state)}"
+            if detail:
+                message += f" — {detail}"
+            self._print(Text(message, style="dim"))
+
+        options.event_callback = on_state
+        store = EvilTwinStore(
+            resolve_storage_path(self.ctx.config.evil_twin.result_path)
+        )
+        try:
+            orchestrator = EvilTwinOrchestrator(
+                self.ctx.config, options=options, store=store
+            )
+            result = orchestrator.run()
+        finally:
+            store.close()
+        self._evil_twin_result = result
+        self._wifi_evil_twin_result(result)
+
+    def _wifi_evil_twin_options(self, args: list[str]) -> EvilTwinOptions | None:
+        options = EvilTwinOptions()
+        index = 0
+        while index < len(args):
+            token = args[index]
+            if token == "--no-xterm":
+                options.open_xterm = False
+            elif token == "--xterm":
+                options.open_xterm = True
+            elif token == "--log-credentials":
+                options.log_credentials = True
+            elif token in {
+                "--monitor",
+                "--monitor-interface",
+                "--ap",
+                "--ap-interface",
+                "--bssid",
+                "--ssid",
+                "--channel",
+                "--strategy",
+            }:
+                if index + 1 >= len(args):
+                    self._error(f"{token} needs a value")
+                    return None
+                value = args[index + 1]
+                index += 1
+                if token in {"--monitor", "--monitor-interface"}:
+                    options.monitor_interface = value
+                elif token in {"--ap", "--ap-interface"}:
+                    options.ap_interface = value
+                elif token == "--bssid":
+                    options.bssid = value
+                elif token == "--ssid":
+                    options.ssid = value
+                elif token == "--channel":
+                    try:
+                        options.channel = int(value)
+                    except ValueError:
+                        self._error(f"invalid channel {value!r}")
+                        return None
+                elif token == "--strategy":
+                    try:
+                        options.strategy = EvilTwinStrategy(value.strip().lower())
+                    except ValueError:
+                        self._error(
+                            "strategy must be pmkid_first, evil_twin_only, or both"
+                        )
+                        return None
+            else:
+                self._error(f"unknown eviltwins option {token!r}")
+                return None
+            index += 1
+        return options
+
+    def _wifi_evil_twin_resolve_target(self, options: EvilTwinOptions) -> None:
+        """Derive the target network from the scan result, scanning if needed."""
+
+        if options.bssid and options.ssid and options.channel is not None:
+            return
+
+        target = self._wifi_target
+        if target is None and self._wifi_aps:
+            target = wifi_toolkit.strongest_ap(self._wifi_aps)
+            if target is not None:
+                self._print(
+                    Text(
+                        f"no target selected; using strongest AP {target.get('ssid')!r}",
+                        style="dim",
+                    )
+                )
+        if target is None:
+            target = self._wifi_evil_twin_auto_scan(options)
+        if target is None:
+            return
+
+        if not options.bssid:
+            options.bssid = str(target.get("bssid") or "") or None
+        if not options.ssid:
+            options.ssid = str(target.get("ssid") or "") or None
+        if options.channel is None:
+            channel = target.get("channel")
+            if isinstance(channel, int):
+                options.channel = channel
+
+    def _wifi_evil_twin_auto_scan(
+        self, options: EvilTwinOptions
+    ) -> dict[str, object] | None:
+        """Scan for a target when the shell has no scan results yet."""
+
+        detected, _ = autodetect_interfaces("", "")
+        interface = (
+            options.monitor_interface
+            or self.ctx.config.evil_twin.monitor_interface
+            or detected
+            or self.ctx.config.capture.interface
+        )
+        info = interface_wireless_info(interface)
+        if not info["wireless"]:
+            return None
+        if not info["monitor_mode"]:
+            self._print(
+                Text(
+                    f"{interface} is not in monitor mode; run `wifi setup monitor on` "
+                    "to auto-detect a target",
+                    style="yellow",
+                )
+            )
+            return None
+
+        seconds = wifi_toolkit.DEFAULT_SCAN_SECONDS
+        self._print(
+            Text(
+                f"no scan results; scanning {interface} for {seconds}s to find a target...",
+                style="dim",
+            )
+        )
+        aps, error = wifi_toolkit.scan(
+            interface, seconds=seconds, popup=wifi_toolkit.xterm_scan_available()
+        )
+        if error:
+            self._error(error)
+            return None
+        target = wifi_toolkit.strongest_ap(aps)
+        if target is None:
+            self._print(Text("no networks found", style="dim"))
+            return None
+        self._wifi_show_aps(aps)
+        self._wifi_target = target
+        self._print(
+            Text(f"selected strongest AP {target.get('ssid')!r}", style="dim")
+        )
+        return target
+
+    def _wifi_evil_twin_status(self) -> None:
+        config = self.ctx.config.evil_twin
+        target = config.target
+        selected = self._wifi_target or {}
+        detected_monitor, detected_ap = autodetect_interfaces(
+            config.monitor_interface, config.ap_interface
+        )
+        bssid = target.bssid or str(selected.get("bssid") or "")
+        ssid = target.ssid or str(selected.get("ssid") or "") or config.hostapd.ssid
+        channel = target.channel or selected.get("channel") or config.hostapd.channel
+        text = Text()
+        text.append("evil twin\n", style="bold")
+        text.append(
+            f"monitor interface: {config.monitor_interface or detected_monitor or 'not detected'}\n"
+        )
+        text.append(
+            f"AP interface: {config.ap_interface or detected_ap or 'not detected'}\n"
+        )
+        text.append(f"target: {ssid} ")
+        text.append(f"({bssid or 'no BSSID'}) channel {channel}\n")
+        text.append(f"strategy: {config.strategy.value}\n")
+        text.append(f"xterm viewers: {'on' if config.open_xterm else 'off'}\n")
+        text.append(f"results: {config.result_path}")
+        result = self._evil_twin_result
+        if result is not None:
+            text.append(f"\nlast run: {result.state.value} — {result.message}")
+            if result.session_dir is not None:
+                text.append(f"\nsession: {result.session_dir}")
+            if result.credentials_captured:
+                text.append(f"\ncredentials captured: {result.credentials_captured}")
+        self._print(text)
+
+    def _wifi_evil_twin_result(self, result: EvilTwinResult) -> None:
+        if result.issues:
+            self._error(result.message)
+            for issue in result.issues:
+                self._print(Text(f"  - {issue}", style="yellow"))
+            return
+        if result.state.value == "error":
+            self._error(result.message)
+            return
+        self._ok(result.message)
+        if result.session_dir is not None:
+            self._print(Text(f"session: {result.session_dir}", style="dim"))
+        if result.credentials_captured:
+            self._print(
+                Text(
+                    f"credentials captured: {result.credentials_captured} "
+                    "(plaintext written only with log_credentials)",
+                    style="dim",
+                )
+            )
+        if result.pmkid_path is not None:
+            self._print(Text(f"PMKID artifact: {result.pmkid_path}", style="dim"))
 
     # -- providers / validate / doctor / alert / replay -------------------
     def command_providers(self, args: list[str]) -> None:

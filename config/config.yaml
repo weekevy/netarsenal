@@ -49,3 +49,57 @@ storage:
   jsonl_path: data/events.jsonl
 ui:
   theme: mono
+evil_twin:
+  # Deprecated and ignored; kept so older config files still load.
+  authorized: false
+  monitor_interface: ''
+  ap_interface: ''
+  target:
+    bssid: ''
+    ssid: ''
+    channel: 0
+  allowlist:
+    bssids: []
+    ssids: []
+  strategy: both
+  portal:
+    ip: 10.0.0.1
+    netmask: 24
+    port: 80
+    dhcp_start: 10.0.0.10
+    dhcp_end: 10.0.0.100
+    lease_time: 1h
+    server_name: Free Wi-Fi
+  hostapd:
+    binary: hostapd
+    wpa_mode: personal
+    ssid: Free Wi-Fi
+    channel: 6
+    hw_mode: g
+    country_code: US
+    wpa_passphrase: netaresenal-decoy
+    mana_wpe: true
+    mana_credout: ''
+  deauth:
+    count: 0
+    interval_seconds: 5.0
+    target_client: ''
+  timeouts:
+    ap_up_seconds: 20.0
+    client_assoc_seconds: 120.0
+    portal_active_seconds: 30.0
+    credential_seconds: 300.0
+  hcxdumptool:
+    binary: hcxdumptool
+    args: []
+    timeout_seconds: 60.0
+  ip_binary: ip
+  iw_binary: iw
+  dnsmasq_binary: dnsmasq
+  aireplay_binary: aireplay-ng
+  iptables_binary: iptables
+  log_credentials: false
+  stop_after_capture: true
+  open_xterm: true
+  output_dir: captures/evil_twin
+  result_path: data/evil_twin.jsonl

@@ -8,6 +8,8 @@ import pytest
 
 from netaresenal.config.loader import load_config
 from netaresenal.config.models import AppConfig, LLMProvider
+from netaresenal.evil_twin import EvilTwinOrchestrator, EvilTwinResult
+from netaresenal.evil_twin.state import EvilTwinState
 from netaresenal.shell import Shell, ShellContext
 from netaresenal.shell.context import (
     apply_set,
@@ -322,10 +324,168 @@ def test_shell_wifi_module_exposes_toolkit_commands(
         "kick",
         "handshake",
         "wpscrack",
+        "eviltwins",
         "pcap",
         "restore",
     ):
         assert command in output
+
+
+def test_shell_wifi_eviltwins_reports_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._dispatch("wifi")
+    capsys.readouterr()
+
+    shell._dispatch("eviltwins")
+    output = capsys.readouterr().out
+    assert "evil twin" in output
+    assert "monitor interface" in output
+    assert "strategy: both" in output
+    assert "i-have-authorization" not in output
+
+
+def test_shell_eviltwins_dry_run_uses_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(EvilTwinOrchestrator, "_interface_issues", lambda self, config: [])
+    monkeypatch.setattr(EvilTwinOrchestrator, "_tool_issues", lambda self, config: [])
+    monkeypatch.setattr(EvilTwinOrchestrator, "_privilege_issues", lambda self: [])
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._dispatch("wifi")
+    capsys.readouterr()
+
+    shell._dispatch(
+        "eviltwins dry-run "
+        "--monitor wlan1 --ap wlan2 --bssid aa:bb:cc:dd:ee:ff "
+        "--ssid Authorized-Test --channel 6 --strategy evil_twin_only"
+    )
+    output = capsys.readouterr().out
+    assert "dry run passed" in output
+
+
+def test_shell_eviltwins_fills_target_from_selection(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from netaresenal.evil_twin import EvilTwinOptions
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    ap = {
+        "bssid": "AA:BB:CC:DD:EE:FF",
+        "ssid": "HomeWifi",
+        "channel": 6,
+        "signal": -45.0,
+    }
+    shell._wifi_aps = [ap]
+    shell._wifi_target = ap
+
+    options = EvilTwinOptions()
+    shell._wifi_evil_twin_resolve_target(options)
+
+    assert options.bssid == "AA:BB:CC:DD:EE:FF"
+    assert options.ssid == "HomeWifi"
+    assert options.channel == 6
+
+
+def test_shell_eviltwins_picks_strongest_ap_without_selection(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from netaresenal.evil_twin import EvilTwinOptions
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._wifi_aps = [
+        {"bssid": "11:11:11:11:11:11", "ssid": "Weak", "channel": 1, "signal": -80.0},
+        {"bssid": "22:22:22:22:22:22", "ssid": "Strong", "channel": 11, "signal": -40.0},
+    ]
+    shell._wifi_target = None
+
+    options = EvilTwinOptions()
+    shell._wifi_evil_twin_resolve_target(options)
+
+    assert options.ssid == "Strong"
+    assert options.channel == 11
+    assert "strongest AP" in capsys.readouterr().out
+
+
+def test_shell_eviltwins_auto_scans_for_target(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from netaresenal.evil_twin import EvilTwinOptions
+    from netaresenal.shell import shell as shell_module
+
+    aps = [
+        {"bssid": "11:11:11:11:11:11", "ssid": "Weak", "channel": 1, "signal": -80.0},
+        {"bssid": "22:22:22:22:22:22", "ssid": "Strong", "channel": 11, "signal": -40.0},
+    ]
+    monkeypatch.setattr(
+        shell_module,
+        "interface_wireless_info",
+        lambda name: {"wireless": True, "monitor_mode": True},
+    )
+    monkeypatch.setattr(
+        shell_module.wifi_toolkit,
+        "scan",
+        lambda interface, *, seconds, popup: (aps, None),
+    )
+    monkeypatch.setattr(
+        shell_module.wifi_toolkit, "xterm_scan_available", lambda: False
+    )
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._wifi_aps = []
+    shell._wifi_target = None
+
+    options = EvilTwinOptions()
+    shell._wifi_evil_twin_resolve_target(options)
+
+    assert options.bssid == "22:22:22:22:22:22"
+    assert options.ssid == "Strong"
+    assert options.channel == 11
+    assert "scanning" in capsys.readouterr().out
+
+
+def test_shell_eviltwins_start_wires_the_result_store(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class FakeStore:
+        def __init__(self, path: Path) -> None:
+            self.path = path
+            self.closed = False
+            created.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+
+    created: list[FakeStore] = []
+    seen: dict[str, object] = {}
+
+    def fake_run(self: EvilTwinOrchestrator) -> EvilTwinResult:
+        seen["store"] = self.store
+        return EvilTwinResult(
+            state=EvilTwinState.TEARDOWN,
+            message="session complete",
+        )
+
+    monkeypatch.setattr("netaresenal.shell.shell.EvilTwinStore", FakeStore)
+    monkeypatch.setattr(EvilTwinOrchestrator, "run", fake_run)
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._dispatch("wifi")
+    capsys.readouterr()
+
+    shell._dispatch("eviltwins start")
+    assert created, "the shell did not create a result store"
+    assert seen["store"] is created[0]
+    assert created[0].closed is True
+    assert "session complete" in capsys.readouterr().out
 
 
 def test_shell_wifi_setup_switches_driver(
@@ -436,6 +596,56 @@ def test_shell_wpscrack_reuses_existing_handshake(
     output = capsys.readouterr().out
     assert "KEY FOUND: secret" in output
     assert str(log) in output
+
+
+def test_shell_wifi_list_hides_the_hash_column(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._wifi_show_aps(
+        [
+            {
+                "bssid": "AA:BB:CC:DD:EE:FF",
+                "ssid": "HomeWifi",
+                "channel": 6,
+                "signal": -45.0,
+            }
+        ]
+    )
+
+    output = capsys.readouterr().out
+    assert "#" not in output
+    assert "HomeWifi" in output
+    assert "AA:BB:CC:DD:EE:FF" in output
+
+
+def test_shell_wifi_target_accepts_bssid_and_ssid(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._dispatch("wifi")
+    capsys.readouterr()
+    ap = {
+        "bssid": "AA:BB:CC:DD:EE:FF",
+        "ssid": "HomeWifi",
+        "channel": 6,
+        "signal": -45.0,
+    }
+    shell._wifi_aps = [ap]
+
+    shell._dispatch("target HomeWifi")
+    assert shell._wifi_target == ap
+    assert "target: HomeWifi" in capsys.readouterr().out
+
+    shell._wifi_target = None
+    shell._dispatch("target aa:bb:cc:dd:ee:ff")
+    assert shell._wifi_target == ap
+
+    spaced = {**ap, "ssid": "My Wifi"}
+    shell._wifi_aps = [spaced]
+    shell._wifi_target = None
+    shell._dispatch("target My Wifi")
+    assert shell._wifi_target == spaced
 
 
 def test_completion_trees_are_nested_completer_safe() -> None:

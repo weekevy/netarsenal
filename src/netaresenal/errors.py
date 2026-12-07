@@ -25,3 +25,11 @@ class AlertError(NetaresenalError):
 
 class WizardError(NetaresenalError):
     """The guided interactive setup cannot continue."""
+
+
+class AuthorizationError(NetaresenalError):
+    """An active test was attempted without explicit authorization."""
+
+
+class EvilTwinError(NetaresenalError):
+    """An Evil Twin orchestration step failed."""
