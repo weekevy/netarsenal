@@ -5,8 +5,21 @@ from __future__ import annotations
 import re
 import socket
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
+
+_INTERFACE_CACHE_TTL_SECONDS = 2.0
+_interface_cache: dict[bool, tuple[float, tuple["InterfaceInfo", ...]]] = {}
+_interface_cache_lock = threading.Lock()
+
+
+def clear_interface_cache() -> None:
+    """Drop cached interface lists (tests, or after a driver rebind)."""
+
+    with _interface_cache_lock:
+        _interface_cache.clear()
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,7 +152,16 @@ def list_interfaces(*, include_virtual: bool = False) -> list[InterfaceInfo]:
 
     Loopback, Docker bridges, veth pairs, VPN tunnels, and other virtual
     interfaces are hidden unless ``include_virtual`` is true.
+
+    The result is cached briefly because the shell and preflight checks ask
+    for the same list several times, and discovery runs ``ip`` subprocesses.
     """
+
+    now = time.monotonic()
+    with _interface_cache_lock:
+        cached = _interface_cache.get(include_virtual)
+        if cached is not None and now - cached[0] < _INTERFACE_CACHE_TTL_SECONDS:
+            return list(cached[1])
 
     try:
         names = [name for _, name in socket.if_nameindex()]
@@ -164,4 +186,6 @@ def list_interfaces(*, include_virtual: bool = False) -> list[InterfaceInfo]:
             )
         )
     result.sort(key=lambda info: (not info.is_default, info.name))
+    with _interface_cache_lock:
+        _interface_cache[include_virtual] = (now, tuple(result))
     return result

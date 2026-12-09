@@ -37,9 +37,17 @@ def _config(tmp_path: Path, *, authorized: bool = True) -> Path:
 
 
 def _skip_host_checks(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(EvilTwinOrchestrator, "_interface_issues", lambda self, config: [])
+    monkeypatch.setattr(
+        EvilTwinOrchestrator,
+        "_interface_issues",
+        lambda self, config, *, probe=True: [],
+    )
     monkeypatch.setattr(EvilTwinOrchestrator, "_tool_issues", lambda self, config: [])
-    monkeypatch.setattr(EvilTwinOrchestrator, "_privilege_issues", lambda self: [])
+    monkeypatch.setattr(
+        EvilTwinOrchestrator,
+        "_privilege_issues",
+        lambda self, *, probe=True: [],
+    )
 
 
 def test_cli_dry_run_passes_without_authorization_flag(

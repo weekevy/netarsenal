@@ -10,6 +10,7 @@ import html
 import logging
 import queue
 import threading
+from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -96,11 +97,30 @@ class PortalHTTPServer(ThreadingHTTPServer):
         server_name: str,
         credentials: queue.Queue[Credential],
         logger: logging.Logger,
+        on_first_hit: Callable[[], None] | None = None,
     ) -> None:
         self.portal_name = server_name
         self.credentials = credentials
         self.logger = logger
+        self.on_first_hit = on_first_hit
+        self._hit_lock = threading.Lock()
+        self._hit_seen = False
         super().__init__(address, PortalRequestHandler)
+
+    def note_hit(self) -> None:
+        """Notify the orchestrator on the first HTTP request from a client."""
+
+        callback: Callable[[], None] | None = None
+        with self._hit_lock:
+            if self._hit_seen:
+                return
+            self._hit_seen = True
+            callback = self.on_first_hit
+        if callback is not None:
+            try:
+                callback()
+            except Exception:  # pragma: no cover - UI callback boundary
+                self.logger.debug("portal first-hit callback failed", exc_info=True)
 
 
 class PortalRequestHandler(BaseHTTPRequestHandler):
@@ -111,21 +131,62 @@ class PortalRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         self.server.logger.debug("portal: " + format, *args)
 
-    def _send_html(self, body: str, status: HTTPStatus = HTTPStatus.OK) -> None:
-        payload = body.encode("utf-8")
+    def _send_bytes(
+        self,
+        payload: bytes,
+        status: HTTPStatus,
+        *,
+        content_type: str,
+        location: str | None = None,
+    ) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        if location is not None:
+            self.send_header("Location", location)
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(payload)
+        if payload:
+            self.wfile.write(payload)
+
+    def _send_html(self, body: str, status: HTTPStatus = HTTPStatus.OK) -> None:
+        self._send_bytes(
+            body.encode("utf-8"),
+            status,
+            content_type="text/html; charset=utf-8",
+        )
+
+    def _send_redirect(self, location: str) -> None:
+        self._send_bytes(
+            b"",
+            HTTPStatus.FOUND,
+            content_type="text/plain; charset=utf-8",
+            location=location,
+        )
+
+    def do_HEAD(self) -> None:
+        self.server.note_hit()
+        self._send_html(render_portal_page(self.server.portal_name))
 
     def do_GET(self) -> None:
-        # Every captive-portal probe gets the form. This keeps the page usable
-        # on phones that request /generate_204, /hotspot-detect.html, etc.
+        self.server.note_hit()
+        path = self.path.split("?", 1)[0]
+        # Captive-portal probes must return something the OS treats as "not the
+        # real internet" so it opens the sign-in page. Android/iOS/macOS/Windows
+        # each use a different probe path.
+        if path in {
+            "/generate_204",
+            "/gen_204",
+            "/ncsi.txt",
+            "/connecttest.txt",
+            "/redirect",
+        }:
+            self._send_redirect("/")
+            return
         self._send_html(render_portal_page(self.server.portal_name))
 
     def do_POST(self) -> None:
+        self.server.note_hit()
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -175,11 +236,13 @@ class PortalServer:
         host: str | None = None,
         port: int | None = None,
         logger: logging.Logger | None = None,
+        on_first_hit: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.host = host or config.portal.ip
         self.port = config.portal.port if port is None else port
         self.logger = logger or logging.getLogger(__name__)
+        self.on_first_hit = on_first_hit
         self.credentials: queue.Queue[Credential] = queue.Queue()
         self._server: PortalHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -200,6 +263,7 @@ class PortalServer:
                 server_name=self.config.portal.server_name,
                 credentials=self.credentials,
                 logger=self.logger,
+                on_first_hit=self.on_first_hit,
             )
         except OSError as exc:
             raise EvilTwinError(

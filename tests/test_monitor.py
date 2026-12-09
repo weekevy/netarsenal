@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
 from netaresenal.alerts.base import Alert, AlertChannel
+from netaresenal.capture.packet_parser import Packet
 from netaresenal.capture.tshark_runner import load_capture_source
 from netaresenal.config.loader import load_all
 from netaresenal.config.models import Severity, severity_rank
-from netaresenal.detectors.base import Event
+from netaresenal.detectors.base import Detector, Event
 from netaresenal.detectors.registry import DetectorRegistry
 from netaresenal.errors import ConfigError, LLMError
 from netaresenal.llm.base import LLMAnalysis, LLMClient, MockLLMClient
@@ -63,6 +66,20 @@ class LowSeverityLLM(LLMClient):
         return True
 
 
+class OrderRecordingDetector(Detector):
+    """Detector that records the order of packets it receives."""
+
+    name = "order"
+
+    def __init__(self) -> None:
+        super().__init__(rule_name="order", severity=Severity.LOW)
+        self.timestamps: list[float] = []
+
+    def analyze(self, window: Sequence[Packet]) -> list[Event]:
+        self.timestamps = [packet.timestamp for packet in window]
+        return []
+
+
 def build_monitor(
     tmp_path: Path, channels: list[AlertChannel]
 ) -> tuple[Monitor, Database, EventStore]:
@@ -80,6 +97,20 @@ def build_monitor(
         events=events,
     )
     return monitor, db, events
+
+
+def test_monitor_sorts_each_window_once_before_detectors(tmp_path: Path) -> None:
+    monitor, _, _ = build_monitor(tmp_path, [])
+    recorder = OrderRecordingDetector()
+    monitor.detectors = [recorder]
+    packets = list(reversed(load_capture_source(FIXTURE)))
+
+    try:
+        monitor._process_window(packets)
+    finally:
+        monitor._shutdown()
+
+    assert recorder.timestamps == sorted(packet.timestamp for packet in packets)
 
 
 def test_monitor_persists_dispatches_and_dedupes(tmp_path: Path) -> None:
@@ -160,3 +191,23 @@ def test_run_monitor_requires_setup_on_first_run(
             config_path=str(tmp_path / "config.yaml"),
             env_path=str(tmp_path / ".env"),
         )
+
+
+def test_worker_analyzes_events_off_the_capture_loop(tmp_path: Path) -> None:
+    channel = RecordingChannel()
+    monitor, db, events = build_monitor(tmp_path, [channel])
+    monitor._start_worker()
+    try:
+        monitor._process_window(load_capture_source(FIXTURE))
+        # The raw event is persisted before analysis completes; alerts and the
+        # LLM-derived records arrive from the worker.
+        assert db.count_events() == 4
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and db.count_alerts() < 4:
+            time.sleep(0.02)
+        assert db.count_alerts() == 4
+        assert len(channel.alerts) == 4
+    finally:
+        monitor._shutdown()
+
+    assert len(read_events(events.path)) == 4

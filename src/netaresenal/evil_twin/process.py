@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import threading
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
@@ -26,6 +27,19 @@ from ..capture.wifi_toolkit import xterm_available, xterm_font, xterm_geometry
 from ..errors import EvilTwinError
 
 logger = logging.getLogger(__name__)
+
+
+def tail_log(log_path: Path | None, *, lines: int = 20) -> str:
+    """Return the last ``lines`` of a tool log for failure diagnostics."""
+
+    if log_path is None or not log_path.exists():
+        return ""
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+            recent = deque(handle, maxlen=max(1, lines))
+    except OSError:
+        return ""
+    return " | ".join(line.strip() for line in recent if line.strip())
 
 
 def find_tool(name: str) -> str | None:

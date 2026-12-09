@@ -26,14 +26,25 @@ def test_portal_captures_credentials_over_loopback() -> None:
             server_name="Test Wi-Fi",
         )
     )
-    portal = PortalServer(config, host="127.0.0.1", port=0)
+    hits: list[int] = []
+    portal = PortalServer(
+        config,
+        host="127.0.0.1",
+        port=0,
+        on_first_hit=lambda: hits.append(1),
+    )
     portal.start()
     try:
         base = f"http://127.0.0.1:{portal.bound_port}"
 
         response = httpx.get(f"{base}/generate_204", timeout=5.0)
+        assert response.status_code == 302
+        assert response.headers["location"] == "/"
+
+        response = httpx.get(f"{base}/hotspot-detect.html", timeout=5.0)
         assert response.status_code == 200
         assert "Sign in to Test Wi-Fi" in response.text
+        assert hits == [1]
 
         response = httpx.post(
             f"{base}/",
@@ -41,6 +52,7 @@ def test_portal_captures_credentials_over_loopback() -> None:
             timeout=5.0,
         )
         assert response.status_code == 200
+        assert hits == [1]
 
         credential = portal.wait_for_credential(timeout=2.0)
         assert credential is not None

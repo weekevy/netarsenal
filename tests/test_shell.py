@@ -246,6 +246,30 @@ def test_shell_module_help_and_unknown_command(
 
 
 def test_shell_module_shows_banner_and_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from netaresenal.shell import shell as shell_module
+
+    monkeypatch.setattr(
+        shell_module,
+        "interface_wireless_info",
+        lambda name: {"wireless": True, "monitor_mode": True},
+    )
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+
+    shell._dispatch("wifi")
+
+    output = capsys.readouterr().out
+    assert "wifi — Monitor mode, access-point scans, deauth, handshakes, and pcaps." in output
+    assert "Monitor mode is active" in output
+    assert "authorized to test" in output
+    assert "scan" in output
+    assert "handshake" in output
+
+
+def test_wifi_menu_groups_commands_under_titles(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
@@ -253,11 +277,39 @@ def test_shell_module_shows_banner_and_warning(
     shell._dispatch("wifi")
 
     output = capsys.readouterr().out
-    assert "wifi — Monitor mode, access-point scans, deauth, handshakes, and pcaps." in output
-    assert "Run `setup` first" in output
-    assert "authorized to test" in output
-    assert "scan" in output
-    assert "handshake" in output
+    adapter = output.index("Adapter")
+    recon = output.index("Recon")
+    attacks = output.index("Capture & attacks")
+    assert adapter < recon < attacks
+    # Adapter commands come before Recon, which comes before attacks.
+    assert adapter < output.index("\n  status") < recon
+    assert recon < output.index("\n  scan") < attacks
+    assert output.index("\n  eviltwins") > attacks
+
+
+def test_other_module_menus_have_no_group_titles(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+
+    shell._dispatch("detectors")
+
+    output = capsys.readouterr().out
+    assert "Adapter" not in output
+    assert "Capture & attacks" not in output
+
+
+def test_banner_does_not_print_the_help_menu(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+
+    shell._banner()
+
+    output = capsys.readouterr().out
+    assert "netaresenal" in output
+    assert "help" not in output.lower()
+    assert "interactive shell" not in output.lower()
 
 
 def test_shell_main_menu_has_no_trailing_slashes(
@@ -351,9 +403,17 @@ def test_shell_eviltwins_dry_run_uses_overrides(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(EvilTwinOrchestrator, "_interface_issues", lambda self, config: [])
+    monkeypatch.setattr(
+        EvilTwinOrchestrator,
+        "_interface_issues",
+        lambda self, config, *, probe=True: [],
+    )
     monkeypatch.setattr(EvilTwinOrchestrator, "_tool_issues", lambda self, config: [])
-    monkeypatch.setattr(EvilTwinOrchestrator, "_privilege_issues", lambda self: [])
+    monkeypatch.setattr(
+        EvilTwinOrchestrator,
+        "_privilege_issues",
+        lambda self, *, probe=True: [],
+    )
 
     shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
     shell._dispatch("wifi")
@@ -366,6 +426,108 @@ def test_shell_eviltwins_dry_run_uses_overrides(
     )
     output = capsys.readouterr().out
     assert "dry run passed" in output
+
+
+def test_shell_scan_uses_an_already_monitor_interface(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from netaresenal.capture.interfaces import InterfaceInfo
+    from netaresenal.shell import shell as shell_module
+
+    states = {
+        "wlp4s0": {"wireless": True, "monitor_mode": False},
+        "wlx-usb": {"wireless": True, "monitor_mode": True},
+    }
+    monkeypatch.setattr(
+        shell_module,
+        "interface_wireless_info",
+        lambda name: states.get(name, {"wireless": False, "monitor_mode": False}),
+    )
+    monkeypatch.setattr(
+        shell_module,
+        "list_interfaces",
+        lambda **_: [
+            InterfaceInfo("wlp4s0", (), True),
+            InterfaceInfo("wlx-usb", (), False),
+        ],
+    )
+    monkeypatch.setattr(
+        shell_module.wifi_toolkit, "xterm_scan_available", lambda: False
+    )
+    scanned: list[str] = []
+
+    def fake_scan(
+        interface: str, *, seconds: float, popup: bool
+    ) -> tuple[list[dict[str, object]], None]:
+        scanned.append(interface)
+        return [], None
+
+    monkeypatch.setattr(shell_module.wifi_toolkit, "scan", fake_scan)
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell.ctx.config = apply_set(shell.ctx.config, "capture.interface", "wlp4s0")
+    shell._dispatch("wifi")
+    capsys.readouterr()
+
+    shell._dispatch("scan")
+
+    output = capsys.readouterr().out
+    assert scanned == ["wlx-usb"]
+    assert "using monitor-mode interface wlx-usb" in output
+    assert "run `setup`" not in output
+
+
+def test_shell_scan_enables_monitor_instead_of_asking_for_setup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from netaresenal.capture.interfaces import InterfaceInfo
+    from netaresenal.shell import shell as shell_module
+
+    states = {"wlx-usb": {"wireless": True, "monitor_mode": False}}
+    monkeypatch.setattr(
+        shell_module,
+        "interface_wireless_info",
+        lambda name: states.get(name, {"wireless": False, "monitor_mode": False}),
+    )
+    monkeypatch.setattr(
+        shell_module,
+        "list_interfaces",
+        lambda **_: [InterfaceInfo("wlx-usb", (), False)],
+    )
+    monkeypatch.setattr(
+        shell_module.wifi_toolkit, "xterm_scan_available", lambda: False
+    )
+    prepared: list[str] = []
+
+    def fake_prepare(interface: str) -> tuple[bool, str, str]:
+        prepared.append(interface)
+        states[interface] = {"wireless": True, "monitor_mode": True}
+        return True, f"{interface}: monitor mode enabled", "yes"
+
+    monkeypatch.setattr(shell_module.wifi_toolkit, "prepare", fake_prepare)
+    scanned: list[str] = []
+    monkeypatch.setattr(
+        shell_module.wifi_toolkit,
+        "scan",
+        lambda interface, *, seconds, popup: (scanned.append(interface) or ([], None)),
+    )
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell.ctx.config = apply_set(shell.ctx.config, "capture.interface", "wlx-usb")
+    shell._dispatch("wifi")
+    capsys.readouterr()
+
+    shell._dispatch("scan")
+
+    output = capsys.readouterr().out
+    assert prepared == ["wlx-usb"]
+    assert scanned == ["wlx-usb"]
+    assert "enabling it" in output
+    assert "run `setup`" not in output
 
 
 def test_shell_eviltwins_fills_target_from_selection(
@@ -537,6 +699,162 @@ def test_shell_wifi_setup_toggles_monitor(
     assert "monitor mode disabled" in capsys.readouterr().out
 
 
+def test_shell_wifi_setup_reuses_active_monitor_without_reprompting(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from netaresenal.shell import shell as shell_module
+
+    monkeypatch.setattr(
+        shell_module,
+        "interface_wireless_info",
+        lambda name: {"wireless": True, "monitor_mode": True},
+    )
+    prepared: list[str] = []
+    monkeypatch.setattr(
+        shell_module.wifi_toolkit,
+        "prepare",
+        lambda interface: prepared.append(interface) or (True, "prepared", "yes"),
+    )
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._dispatch("wifi")
+    capsys.readouterr()
+
+    shell._dispatch("setup")
+
+    output = capsys.readouterr().out
+    assert prepared == []
+    assert "monitor mode already active" in output
+
+
+def test_shell_wifi_setup_interface_persists_choice(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._dispatch("wifi")
+    capsys.readouterr()
+
+    shell._dispatch("setup interface wlx-usb")
+
+    assert shell.ctx.config.capture.interface == "wlx-usb"
+    assert shell.ctx.config.evil_twin.monitor_interface == "wlx-usb"
+    reloaded = load_config(tmp_path / "config.yaml", tmp_path / ".env")
+    assert reloaded.capture.interface == "wlx-usb"
+    assert reloaded.evil_twin.monitor_interface == "wlx-usb"
+
+
+def test_guided_setup_saves_chosen_capture_and_evil_twin_adapters(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from netaresenal.capture.interfaces import InterfaceInfo
+    from netaresenal.shell import shell as shell_module
+
+    infos = [
+        InterfaceInfo(
+            name="wlp4s0",
+            addresses=("192.168.1.9",),
+            is_default=True,
+            is_physical=True,
+        ),
+        InterfaceInfo(
+            name="wlx-usb",
+            addresses=(),
+            is_default=False,
+            is_usb=True,
+            usb_name="USB Wi-Fi",
+            is_physical=True,
+        ),
+    ]
+    monkeypatch.setattr(shell_module, "list_interfaces", lambda **_: infos)
+    monkeypatch.setattr(
+        shell_module,
+        "interface_wireless_info",
+        lambda name: {"wireless": True, "monitor_mode": False},
+    )
+
+    def fake_prompt(message: str, *, default: str = "", **_: object) -> str:
+        if message.startswith("capture interface"):
+            return "2"
+        if message.startswith("evil twin monitor interface"):
+            return "2"
+        if message.startswith("evil twin AP interface"):
+            return "1"
+        if message.startswith("provider"):
+            return "ollama"
+        return default
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._guided_setup(fake_prompt)
+
+    output = capsys.readouterr().out
+    assert "1. wlp4s0 (Wi-Fi, managed)" in output
+    assert "2. wlx-usb (Wi-Fi, managed) — USB Wi-Fi" in output
+    assert shell.ctx.config.capture.interface == "wlx-usb"
+    assert shell.ctx.config.evil_twin.monitor_interface == "wlx-usb"
+    assert shell.ctx.config.evil_twin.ap_interface == "wlp4s0"
+
+    reloaded = load_config(tmp_path / "config.yaml", tmp_path / ".env")
+    assert reloaded.capture.interface == "wlx-usb"
+    assert reloaded.evil_twin.monitor_interface == "wlx-usb"
+    assert reloaded.evil_twin.ap_interface == "wlp4s0"
+
+
+def test_shell_eviltwins_auto_scan_uses_saved_capture_interface(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from netaresenal.evil_twin import EvilTwinOptions
+    from netaresenal.shell import shell as shell_module
+
+    aps = [
+        {"bssid": "22:22:22:22:22:22", "ssid": "Strong", "channel": 11, "signal": -40.0}
+    ]
+    scanned: list[str] = []
+
+    monkeypatch.setattr(
+        "netaresenal.evil_twin.orchestrator.interface_wireless_info",
+        lambda name: {
+            "wireless": name == "wlx-usb",
+            "monitor_mode": name == "wlx-usb",
+        },
+    )
+    monkeypatch.setattr(
+        "netaresenal.evil_twin.orchestrator.autodetect_interfaces",
+        lambda monitor, ap: (monitor or "wlan0", ap or "wlan1"),
+    )
+    monkeypatch.setattr(
+        shell_module,
+        "interface_wireless_info",
+        lambda name: {"wireless": True, "monitor_mode": True},
+    )
+
+    def fake_scan(
+        interface: str, *, seconds: float, popup: bool
+    ) -> tuple[list[dict[str, object]], None]:
+        scanned.append(interface)
+        return aps, None
+
+    monkeypatch.setattr(shell_module.wifi_toolkit, "scan", fake_scan)
+    monkeypatch.setattr(
+        shell_module.wifi_toolkit, "xterm_scan_available", lambda: False
+    )
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell.ctx.config = apply_set(shell.ctx.config, "capture.interface", "wlx-usb")
+    shell._wifi_aps = []
+    shell._wifi_target = None
+
+    options = EvilTwinOptions()
+    shell._wifi_evil_twin_resolve_target(options)
+
+    assert scanned == ["wlx-usb"]
+    assert options.ssid == "Strong"
+
+
 def test_shell_wifi_install_reports_missing_tools(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -598,7 +916,7 @@ def test_shell_wpscrack_reuses_existing_handshake(
     assert str(log) in output
 
 
-def test_shell_wifi_list_hides_the_hash_column(
+def test_shell_wifi_list_numbers_access_points(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
@@ -609,14 +927,26 @@ def test_shell_wifi_list_hides_the_hash_column(
                 "ssid": "HomeWifi",
                 "channel": 6,
                 "signal": -45.0,
-            }
+            },
+            {
+                "bssid": "11:22:33:44:55:66",
+                "ssid": "OfficeWifi",
+                "channel": 11,
+                "signal": -70.0,
+            },
         ]
     )
 
     output = capsys.readouterr().out
-    assert "#" not in output
     assert "HomeWifi" in output
+    assert "OfficeWifi" in output
     assert "AA:BB:CC:DD:EE:FF" in output
+    assert "target <n>" in output
+    # Each access point gets a 1-based number for quick selection.
+    home = next(line for line in output.splitlines() if "HomeWifi" in line)
+    office = next(line for line in output.splitlines() if "OfficeWifi" in line)
+    assert home.split()[0] == "1"
+    assert office.split()[0] == "2"
 
 
 def test_shell_wifi_target_accepts_bssid_and_ssid(
@@ -646,6 +976,12 @@ def test_shell_wifi_target_accepts_bssid_and_ssid(
     shell._wifi_target = None
     shell._dispatch("target My Wifi")
     assert shell._wifi_target == spaced
+
+    shell._wifi_aps = [ap, spaced]
+    shell._wifi_target = None
+    shell._dispatch("target 2")
+    assert shell._wifi_target == spaced
+    assert "target: My Wifi" in capsys.readouterr().out
 
 
 def test_completion_trees_are_nested_completer_safe() -> None:

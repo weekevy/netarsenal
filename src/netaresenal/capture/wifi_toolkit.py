@@ -51,13 +51,18 @@ DEFAULT_PCAP_SECONDS = 30
 XTERM_COLUMNS = 100
 XTERM_ROWS = 30
 XTERM_FONT = "Monospace"
-XTERM_FONT_SIZE = 13
+# Preferred font size. Auto-detected desktop fonts are capped at this size so
+# tool windows stay compact and show more of airodump-ng's table.
+XTERM_FONT_SIZE = 11
+XTERM_FONT_MIN_SIZE = 8
 XTERM_RIGHT_MARGIN = 40
 XTERM_TOP_MARGIN = 60
 # Keep the window open after the tool exits so its output is always readable.
 XTERM_HOLD_SECONDS = 8
 
 _FONT_SPEC_RE = re.compile(r"^(?P<family>.+?)(?:\s+(?P<size>\d+(?:\.\d+)?))?$")
+_SCRIPT_LOG_RE = re.compile(r"^Script (?:started|done)\b.*$", re.MULTILINE)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 _REQUIRED_TOOLS = (
     "ip",
@@ -373,12 +378,27 @@ def _parse_font_spec(value: str) -> tuple[str | None, int | None]:
     return (family or None), size
 
 
+def _detected_font_size(size: int | None) -> int:
+    """Return a compact size for a font detected from the desktop.
+
+    Explicit ``WIFI_XTERM_FONT`` overrides are honored exactly; this cap only
+    applies to automatic detection so tool windows do not inherit a large
+    desktop font.
+    """
+
+    if size is None:
+        return XTERM_FONT_SIZE
+    return max(XTERM_FONT_MIN_SIZE, min(size, XTERM_FONT_SIZE))
+
+
 def xterm_font() -> tuple[str, int]:
     """Return the xterm font, matching the desktop monospace font.
 
     Resolution order: ``NETARESENAL_WIFI_XTERM_FONT``, X resources, the GNOME
     monospace font, then fontconfig's default monospace family. A value such as
-    ``"JetBrains Mono 12"`` sets both the family and the size.
+    ``"JetBrains Mono 12"`` sets both the family and the size. Auto-detected
+    sizes are capped at :data:`XTERM_FONT_SIZE` unless the user set an explicit
+    override.
     """
 
     override = env("WIFI_XTERM_FONT")
@@ -395,7 +415,7 @@ def xterm_font() -> tuple[str, int]:
             if match:
                 family, size = _parse_font_spec(match.group(1))
                 if family:
-                    return family, size or XTERM_FONT_SIZE
+                    return family, _detected_font_size(size)
 
     gsettings = _find_tool("gsettings")
     if gsettings is not None:
@@ -404,7 +424,7 @@ def xterm_font() -> tuple[str, int]:
         )
         family, size = _parse_font_spec(value)
         if family:
-            return family, size or XTERM_FONT_SIZE
+            return family, _detected_font_size(size)
 
     fc_match = _find_tool("fc-match")
     if fc_match is not None:
@@ -416,10 +436,14 @@ def xterm_font() -> tuple[str, int]:
 
 
 def _sudo_command(command: list[str]) -> str:
-    """Quote a command and prepend sudo when the shell is not root."""
+    """Quote a command for an xterm script, where sudo can prompt for a password.
 
-    parts = [*_sudo_prefix(), *command]
-    return " ".join(shlex.quote(part) for part in parts)
+    The xterm always has a TTY, so ``sudo -n`` (used by headless probes) would
+    fail even though the user could type a password in the window.
+    """
+
+    prefix: list[str] = [] if os.geteuid() == 0 else ["sudo"]
+    return " ".join(shlex.quote(part) for part in [*prefix, *command])
 
 
 def _xterm_command(title: str, script: str) -> list[str] | None:
@@ -444,13 +468,27 @@ def _xterm_command(title: str, script: str) -> list[str] | None:
     ]
 
 
+def _clean_tool_output(text: str) -> str:
+    """Strip pty/typescript noise and ANSI escapes from captured tool output."""
+
+    text = _SCRIPT_LOG_RE.sub("", text)
+    text = _ANSI_RE.sub("", text)
+    return text.replace("\r", "").strip()
+
+
 def _xterm_script(
     command: str,
     log_path: Path | None = None,
     *,
     hold: int = XTERM_HOLD_SECONDS,
 ) -> str:
-    """Wrap a shell command so output is tee'd and stays visible.
+    """Wrap a shell command so output is visible and stays readable.
+
+    When a log path is given, ``script`` runs the command on a pseudo-terminal
+    and records it. That matters for full-screen tools such as ``airodump-ng``:
+    piping their stdout through ``tee`` makes them think they are writing to a
+    file, so the live table is buffered or missing entirely. The pty keeps the
+    interactive display working while still producing a log for error messages.
 
     The trailing ``read`` keeps the window open after the tool exits. Without
     it, airodump-ng, aireplay-ng, and aircrack-ng often print their final
@@ -458,10 +496,16 @@ def _xterm_script(
     """
 
     lines = ["set -o pipefail"]
-    if log_path is not None:
-        lines.append(f"{command} 2>&1 | tee {shlex.quote(str(log_path))}")
-        lines.append("status=${PIPESTATUS[0]}")
+    recorder = _find_tool("script") if log_path is not None else None
+    if log_path is not None and recorder is not None:
+        lines.append(
+            f"{shlex.quote(recorder)} -q -e -f -c {shlex.quote(command)} "
+            f"{shlex.quote(str(log_path))}"
+        )
+        lines.append("status=$?")
     else:
+        # No pty helper: keep the live output on the terminal rather than
+        # piping it, even if that means no log is captured.
         lines.append(command)
         lines.append("status=$?")
     lines.append("echo")
@@ -525,7 +569,9 @@ def _run_in_xterm(
     output = ""
     if log_path is not None:
         with contextlib.suppress(OSError):
-            output = log_path.read_text(encoding="utf-8", errors="replace").strip()
+            output = _clean_tool_output(
+                log_path.read_text(encoding="utf-8", errors="replace")
+            )
         if not keep_log:
             with contextlib.suppress(OSError):
                 log_path.unlink()
@@ -566,7 +612,7 @@ def _scan_with_xterm(
         ]
     )
     # Start the timer after sudo so a password prompt does not eat scan time.
-    # tee keeps both stdout and stderr visible and readable if the window closes.
+    # ``script`` keeps airodump-ng on a pty (live table) and records a log.
     script = _xterm_script(scan_command, error_log)
     command = _xterm_command("netaresenal - airodump-ng scan", script)
     if command is None:
@@ -591,7 +637,9 @@ def _scan_with_xterm(
     if not csv_path.exists():
         detail = ""
         with contextlib.suppress(OSError):
-            detail = error_log.read_text(encoding="utf-8", errors="replace").strip()
+            detail = _clean_tool_output(
+                error_log.read_text(encoding="utf-8", errors="replace")
+            )
         with contextlib.suppress(OSError):
             error_log.unlink()
         if _needs_root(detail):

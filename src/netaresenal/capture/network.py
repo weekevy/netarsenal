@@ -9,8 +9,11 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+
+from .interfaces import clear_interface_cache
 
 # ARPHRD_IEEE80211_RADIOTAP: the kernel interface type used for monitor-mode
 # Wi-Fi captures. A normal (managed) Wi-Fi adapter is exposed as ARPHRD_ETHER.
@@ -22,6 +25,31 @@ _ARPHRD_RADIOTAP = 803
 RTL8188EU_DRIVER = "8188eu"
 RTL8XXXU_DRIVER = "rtl8xxxu"
 
+# Interface state does not change on its own, but shell commands and preflight
+# probes read it several times in a row. A short TTL avoids repeated sysfs
+# walks without hiding a mode change for long; mutating helpers invalidate it.
+_WIRELESS_INFO_TTL_SECONDS = 2.0
+_wireless_info_cache: dict[tuple[str, str], tuple[float, dict[str, bool]]] = {}
+_wireless_info_lock = threading.Lock()
+
+
+def clear_wireless_info_cache() -> None:
+    """Drop cached interface state (tests, or after an out-of-band change)."""
+
+    with _wireless_info_lock:
+        _wireless_info_cache.clear()
+
+
+def _forget_wireless_info(interface: str | None = None) -> None:
+    """Drop cached state for one interface, or all of them when None."""
+
+    with _wireless_info_lock:
+        if interface is None:
+            _wireless_info_cache.clear()
+            return
+        for key in [key for key in _wireless_info_cache if key[1] == interface]:
+            del _wireless_info_cache[key]
+
 
 def interface_wireless_info(
     interface: str, sysfs_base: Path = Path("/sys/class/net")
@@ -32,20 +60,35 @@ def interface_wireless_info(
     required. On Wi-Fi in managed mode only your own unicast traffic plus
     broadcasts (ARP, DHCP) are visible; full network visibility requires a
     monitor-mode interface.
+
+    Results are cached for a couple of seconds because shell prompts and
+    preflight checks ask for the same adapter repeatedly.
     """
 
     if not interface:
         return {"wireless": False, "monitor_mode": False}
+    key = (str(sysfs_base), interface)
+    now = time.monotonic()
+    with _wireless_info_lock:
+        cached = _wireless_info_cache.get(key)
+        if cached is not None and now - cached[0] < _WIRELESS_INFO_TTL_SECONDS:
+            return dict(cached[1])
+
     base = sysfs_base / interface
     if not base.exists():
-        return {"wireless": False, "monitor_mode": False}
-    wireless = (base / "wireless").exists()
-    monitor_mode = False
-    try:
-        monitor_mode = int((base / "type").read_text().strip()) == _ARPHRD_RADIOTAP
-    except (OSError, ValueError):
+        result = {"wireless": False, "monitor_mode": False}
+    else:
+        wireless = (base / "wireless").exists()
         monitor_mode = False
-    return {"wireless": wireless, "monitor_mode": monitor_mode}
+        try:
+            monitor_mode = int((base / "type").read_text().strip()) == _ARPHRD_RADIOTAP
+        except (OSError, ValueError):
+            monitor_mode = False
+        result = {"wireless": wireless, "monitor_mode": monitor_mode}
+
+    with _wireless_info_lock:
+        _wireless_info_cache[key] = (now, result)
+    return dict(result)
 
 
 def find_iw() -> str | None:
@@ -220,6 +263,8 @@ def ensure_monitor_driver(
     if interface_driver(interface) != preferred:
         return False, f"driver switch failed; {interface} did not bind to {preferred}"
 
+    _forget_wireless_info()
+    clear_interface_cache()
     return True, f"{interface} switched to {preferred}"
 
 
@@ -286,6 +331,8 @@ def switch_driver(interface: str, target: str) -> tuple[bool, str]:
     time.sleep(3)
     if interface_driver(interface) != target:
         return False, f"driver switch failed; {interface} did not bind to {target}"
+    _forget_wireless_info()
+    clear_interface_cache()
     return True, f"{interface} switched to {target}"
 
 
@@ -327,6 +374,7 @@ def set_monitor_mode(interface: str, *, enable: bool) -> tuple[bool, str]:
             return False, detail or f"{' '.join(step)} failed"
 
     action = "enabled" if enable else "disabled"
+    _forget_wireless_info(interface)
     return True, f"{interface}: monitor mode {action}"
 
 

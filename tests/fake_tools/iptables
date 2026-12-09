@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Fake iptables for the Evil Twin simulation tests."""
+
+from __future__ import annotations
+
+import sys
+
+args = sys.argv[1:]
+if "-C" in args:
+    # Report "rule absent" so the orchestrator installs it.
+    sys.exit(1)
+# -A, -D, -S, and anything else succeed.
+sys.exit(0)

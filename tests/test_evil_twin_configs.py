@@ -14,8 +14,13 @@ from netaresenal.config.models import (
 )
 from netaresenal.evil_twin.configs import (
     interface_mode,
+    iptables_delete_args,
+    iptables_list_args,
     iptables_rule_args,
     netmask_from_prefix,
+    parse_iw_dev_phys,
+    parse_iw_supported_modes,
+    parse_mana_credentials,
     render_dnsmasq,
     render_hostapd,
 )
@@ -108,6 +113,63 @@ def test_interface_mode_and_netmask_helpers() -> None:
     assert interface_mode("type __ap") == "__ap"
     assert interface_mode("no interface here") is None
     assert netmask_from_prefix(24) == "255.255.255.0"
+
+
+def test_iptables_rules_are_tagged_and_removable_by_tag() -> None:
+    args = iptables_rule_args(
+        "-A",
+        ap_interface="wlan2",
+        portal_ip="10.0.0.1",
+        portal_port=80,
+        comment="netaresenal-session-1",
+    )
+    assert args[args.index("--comment") + 1] == "netaresenal-session-1"
+
+    listing = iptables_list_args()
+    assert listing[-2:] == ["-S", "PREROUTING"]
+
+    rule = (
+        "-A PREROUTING -i wlan2 -p tcp --dport 80 -m comment "
+        "--comment netaresenal-session-1 -j DNAT --to-destination 10.0.0.1:80"
+    )
+    delete = iptables_delete_args(rule)
+    assert delete is not None
+    assert delete[:6] == ["iptables", "-w", "-t", "nat", "-D", "PREROUTING"]
+    assert "netaresenal-session-1" in delete
+    assert iptables_delete_args("-P PREROUTING ACCEPT") is None
+
+
+def test_parse_iw_capabilities_and_phys() -> None:
+    listing = """
+Wiphy phy0
+        Supported interface modes:
+                 * IBSS
+                 * managed
+                 * AP
+                 * monitor
+        Band 1:
+                Frequencies:
+"""
+    modes = parse_iw_supported_modes(listing)
+    assert {"ap", "monitor", "managed"} <= modes
+
+    dev = """
+phy#1
+        Interface wlan2
+                type managed
+phy#0
+        Interface wlan1
+                type monitor
+"""
+    assert parse_iw_dev_phys(dev) == {"wlan2": 1, "wlan1": 0}
+
+
+def test_parse_mana_credentials_skips_malformed_lines() -> None:
+    text = "# comment\n\nalice:secret\nbob\ttrustno1\nno-password:\n"
+    assert parse_mana_credentials(text) == [
+        ("alice", "secret"),
+        ("bob", "trustno1"),
+    ]
 
 
 def test_redacted_config_hides_the_decoy_passphrase() -> None:

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import queue
 import signal
+import threading
 import time
 from types import FrameType
 from typing import Any
@@ -28,6 +30,9 @@ from .storage.events import EventStore
 from .utils.logger import setup_logging
 
 logger = logging.getLogger(__name__)
+
+_EVENT_QUEUE_SIZE = 4096
+_WORKER_JOIN_SECONDS = 5.0
 
 
 class Monitor:
@@ -53,6 +58,11 @@ class Monitor:
         self._closed = False
         self._cooldown: dict[tuple[str, str, str], float] = {}
         self._old_handlers: dict[int, Any] = {}
+        self._queue: queue.Queue[Event | None] = queue.Queue(
+            maxsize=_EVENT_QUEUE_SIZE
+        )
+        self._worker: threading.Thread | None = None
+        self._dropped_events = 0
 
     # -- lifecycle ---------------------------------------------------------
     def run(self) -> None:
@@ -74,7 +84,11 @@ class Monitor:
                 ", ".join(detector.name for detector in self.detectors),
             )
             with runner:
-                self._loop(runner)
+                self._start_worker()
+                try:
+                    self._loop(runner)
+                finally:
+                    self._stop_worker()
         finally:
             if runner is not None:
                 runner.stop()
@@ -131,10 +145,13 @@ class Monitor:
     def _process_window(self, window: list[Packet]) -> None:
         if not window:
             return
+        # Sort once for every detector. Detectors used to sort their own copy of
+        # the window, which repeated the same O(n log n) work per detector.
+        ordered = sorted(window, key=lambda packet: packet.timestamp)
         events: list[Event] = []
         for detector in self.detectors:
             try:
-                events.extend(detector.analyze(window))
+                events.extend(detector.analyze(ordered))
             except Exception:  # pragma: no cover - defensive detector boundary
                 logger.exception("Detector %s failed on a window", detector.rule_name)
 
@@ -158,13 +175,34 @@ class Monitor:
             cutoff = now - max(cooldown, 1.0)
             self._cooldown = {k: v for k, v in self._cooldown.items() if v >= cutoff}
 
+        # Persist the raw event immediately so a slow LLM or alert channel can
+        # never drop it. Analysis and delivery are moved off the capture loop.
+        self.db.insert_event(event)
+        if self._worker is None:
+            self._consume_event(event)
+            return
+        try:
+            self._queue.put_nowait(event)
+        except queue.Full:
+            self._dropped_events += 1
+            if self._dropped_events == 1 or self._dropped_events % 100 == 0:
+                logger.warning(
+                    "analysis queue full (%d slots); dropping event %s "
+                    "(total dropped: %d)",
+                    _EVENT_QUEUE_SIZE,
+                    event.id,
+                    self._dropped_events,
+                )
+
+    def _consume_event(self, event: Event) -> None:
+        """Analyze, persist, and dispatch a single already-stored event."""
+
         analysis = self._analyze(event)
         final_severity = max_severity(event.severity_hint, analysis.severity)
         from .alerts.base import Alert  # local import avoids an import cycle at module load
 
         alert = Alert(event=event, analysis=analysis, final_severity=final_severity)
 
-        self.db.insert_event(event)
         self.events.append(event, analysis)
         self.db.insert_alert(alert)
 
@@ -189,6 +227,69 @@ class Monitor:
             analysis.summary,
         )
 
+    # -- analysis worker ---------------------------------------------------
+    def _start_worker(self) -> None:
+        """Start the bounded analysis worker that keeps the capture loop hot."""
+
+        if self._worker is not None:
+            return
+        self._worker = threading.Thread(
+            target=self._worker_loop,
+            name="netaresenal-analysis",
+            daemon=True,
+        )
+        self._worker.start()
+        logger.debug("started analysis worker")
+
+    def _stop_worker(self) -> None:
+        """Drain queued events (bounded) and stop the analysis worker."""
+
+        worker = self._worker
+        if worker is None:
+            return
+        self._worker = None
+        deadline = time.monotonic() + _WORKER_JOIN_SECONDS
+        while worker.is_alive() and time.monotonic() < deadline:
+            try:
+                self._queue.put(None, timeout=0.1)
+                break
+            except queue.Full:
+                continue
+        worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        if worker.is_alive():
+            logger.warning(
+                "analysis worker still busy after %.1fs; %d queued event(s) "
+                "may be unprocessed",
+                _WORKER_JOIN_SECONDS,
+                self._queue.qsize(),
+            )
+        if self._dropped_events:
+            logger.warning(
+                "dropped %d event(s) because the analysis queue was full",
+                self._dropped_events,
+            )
+
+    def _worker_loop(self) -> None:
+        while True:
+            try:
+                event = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if event is None:
+                return
+            started = time.monotonic()
+            try:
+                self._consume_event(event)
+            except Exception:  # pragma: no cover - worker boundary
+                logger.exception("Failed to process event %s", event.id)
+            else:
+                logger.debug(
+                    "analyzed event %s in %.3fs (queue=%d)",
+                    event.id,
+                    time.monotonic() - started,
+                    self._queue.qsize(),
+                )
+
     def _analyze(self, event: Event) -> LLMAnalysis:
         if self.llm is None or not severity_at_least(
             event.severity_hint, self.config.llm.min_severity_to_analyze
@@ -204,6 +305,7 @@ class Monitor:
         if self._closed:
             return
         self._closed = True
+        self._stop_worker()
         for channel in self.channels:
             try:
                 channel.close()

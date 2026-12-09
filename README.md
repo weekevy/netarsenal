@@ -326,7 +326,7 @@ main menu. Commands can still be run one-shot from the main menu, for example
 
 | Module | Commands inside |
 |---|---|
-| `wifi` | `status`, `setup [driver [preferred\|fallback\|<name>] \| monitor on\|off]`, `install`, `scan [s]`, `list`, `target <bssid\|ssid\|n>`, `kick [n]`, `handshake [s]`, `wpscrack [wordlist]`, `pcap [s]`, `channel <n>`, `restore` |
+| `wifi` | `status`, `setup [interface [<name>] \| driver [preferred\|fallback\|<name>] \| monitor on\|off]`, `install`, `scan [s]`, `list`, `target <bssid\|ssid\|n>`, `kick [n]`, `handshake [s]`, `wpscrack [wordlist]`, `pcap [s]`, `channel <n>`, `restore` |
 | `sniff` (`sniffing`, `capture`) | `packets`, `traffic`, `interfaces`, `replay <file>` |
 | `monitor` | `run`, `start`, `stop`, `restart`, `status`, `events`, `ticker on\|off` |
 | `config` | `set`, `get`, `show`, `save`, `reload`, `setup` |
@@ -386,11 +386,14 @@ monitor mode was enabled by the toolkit.
 `scan`, `kick`, `handshake`, `pcap`, and `wpscrack` open a medium `xterm`
 window docked to the right edge of the screen, using the desktop's monospace
 font, so you can watch `airodump-ng`, `aireplay-ng`, and `aircrack-ng` work
-live. The window stays open for a few seconds after the tool exits so its final
-output is readable, and the shell then prints the parsed result. Override the
-font with `NETARESENAL_WIFI_XTERM_FONT="Family 12"`. On a headless host, or
-when `xterm` is unavailable, they fall back to silent capture; force that
-behavior with `NETARESENAL_WIFI_XTERM=0`.
+live. Tools run on a pseudo-terminal inside the window, so `airodump-ng`'s live
+table renders instead of being buffered or hidden by a pipe. Auto-detected
+fonts are capped at 11 pt to keep the window compact. The window stays open for
+a few seconds after the tool exits so its final output is readable, and the
+shell then prints the parsed result. Override the font with
+`NETARESENAL_WIFI_XTERM_FONT="Family 12"`. On a headless host, or when `xterm`
+is unavailable, they fall back to silent capture; force that behavior with
+`NETARESENAL_WIFI_XTERM=0`.
 
 Only use these active attacks on networks you own or are authorized to test.
 
@@ -434,6 +437,18 @@ networks with SSID, channel, BSSID, and signal. Lock the adapter to one channel
 with `wifi channel <n>` — a monitor-mode radio listens to a single channel at a
 time, so this targets the network you actually want to watch.
 
+Monitor mode does not survive a reboot or a new shell session. Wi-Fi commands
+re-enable it automatically from the saved adapter instead of asking you to run
+setup again, and they use another adapter that is already in monitor mode if
+one is present.
+
+`wifi setup interface` lists every available adapter with its wireless/monitor
+state and asks which one to use; `wifi setup interface <name>` selects one
+directly. The guided `setup` prompt asks for the capture, Evil Twin monitor, and
+Evil Twin AP adapters. Choices are written to `capture.interface` and
+`evil_twin.*`, and the monitor role is kept in sync, so the USB adapter you
+picked stays the default instead of the built-in radio being auto-selected.
+
 `providers check` tests Ollama, OpenAI, Anthropic Claude, DeepSeek, and Custom
 in parallel and shows missing keys or unreachable endpoints inline.
 
@@ -465,7 +480,8 @@ IDLE -> RECON -> AP_UP -> DEAUTH_LOOP -> CLIENT_ASSOC
 
 `ERROR` is reachable from every live state. Transitions come from hostapd log
 lines (`AP-ENABLED`, `AP-STA-CONNECTED`), `iw` interface checks, dnsmasq
-`DHCPACK`, iptables rule state, portal POSTs, process exits, and hard deadlines.
+`DHCPACK`, the first portal HTTP request, iptables rule state, portal POSTs,
+process exits, and hard deadlines.
 Hostapd, dnsmasq, aireplay-ng, and hcxdumptool logs are shown live in xterm
 windows when a display is available; set `open_xterm: false` or pass
 `--no-xterm` to keep them in the session log files.
@@ -473,11 +489,17 @@ windows when a display is available; set `open_xterm: false` or pass
 **Requirements and guardrails**
 
 1. Two adapters: one in monitor mode for recon/deauth, one managed adapter for
-   the rogue AP. Missing interface names are detected automatically; startup
-   still fails fast if the adapters are missing, identical, or in the wrong mode.
+   the rogue AP. The guided `setup` prompts for both roles and saves them;
+   `capture.interface` (or `wifi setup interface <name>`) is used as the monitor
+   adapter when `evil_twin.monitor_interface` is blank, so a selected USB radio
+   is not silently replaced by the built-in adapter. Missing roles are still
+   detected automatically; startup fails fast if the adapters are missing,
+   identical, or in the wrong mode. Hardware probing also rejects two
+   interfaces that share one radio/`phy`.
 2. Tools on `PATH` (or set absolute binary paths in config): `hostapd` or
    `hostapd-mana`, `dnsmasq`, `aireplay-ng`, `iptables`, `iw`, and `ip`.
-   `hcxdumptool` is optional unless `strategy: pmkid_first`.
+   `hcxdumptool` is optional unless `strategy: pmkid_first`;
+   `hcxpcapngtool` is used when available to convert `pcapng` to `.22000`.
 3. Target BSSID/SSID/channel are configuration or CLI options. In the shell,
    the selected scan target is used automatically; with no selection it picks
    the strongest AP, and with no scan results it scans first. The target SSID,
@@ -487,9 +509,10 @@ windows when a display is available; set `open_xterm: false` or pass
    target is outside the engagement scope. It is a warning, not a substitute
    for real authorization.
 
-Start with a dry run. It validates config, both adapter modes, tool
-availability, and privileges without spawning hostapd, dnsmasq, or
-aireplay-ng:
+Start with a dry run. By default it is **offline**: it validates the config,
+interface names, tool lookups, and target without running `iw`, `sudo`, a scan,
+or any attack tool. Add `--probe` (or `--preflight`) to also check adapter
+modes, radio capabilities, and privileges:
 
 ```bash
 # Merge config/evil_twin.example.yaml into config/config.yaml, or edit the
@@ -497,6 +520,9 @@ aireplay-ng:
 netaresenal evil-twin --dry-run \
   --monitor-interface wlan1 --ap-interface wlan2 \
   --bssid AA:BB:CC:DD:EE:FF --ssid Authorized-Test --channel 6
+
+# Same checks, plus iw/sudo hardware probes:
+netaresenal evil-twin --dry-run --probe
 ```
 
 Run the session from the CLI:
@@ -526,12 +552,30 @@ Strategies:
 
 Cleanup is unconditional: normal exit, exceptions, Ctrl+C, and SIGTERM stop
 every owned process group, remove the redirect rule, delete the temporary AP
-address, close the portal, and remove temporary hostapd/dnsmasq configs. Session
-logs stay under `captures/evil_twin/session_*` and records are appended to
-`data/evil_twin.jsonl` (both configurable). Credentials are redacted at INFO and
-in the JSONL sink by default. Full plaintext capture requires the explicit
-`log_credentials: true` setting or `--log-credentials` flag and is logged only at
-DEBUG.
+address, close the portal, and remove temporary hostapd/dnsmasq configs. The
+redirect rule carries a unique `netaresenal-...` comment; a small
+`active_session.json` marker lets the next run remove a rule and AP address
+left behind by a killed session. Session directories are mode `0700`, and
+credential/result files are `0600`.
+
+Session logs stay under `captures/evil_twin/session_*` and records are appended
+to `data/evil_twin.jsonl` (both configurable). Credentials are redacted at INFO
+and in the JSONL sink by default. Full plaintext capture requires the explicit
+`log_credentials: true` setting or `--log-credentials` flag and is logged only
+at DEBUG. `hostapd-mana` enterprise credentials are parsed into the same
+structured records instead of being recorded as a path only.
+
+Portal readiness advances on a dnsmasq `DHCPACK` **or** the first HTTP request
+from a client, so static-IP clients still reach `PORTAL_ACTIVE`. The portal
+answers Android/iOS/macOS/Windows captive-portal probes with a redirect to the
+form. If `aireplay-ng` exits with an error, the session fails visibly with the
+tail of its log instead of silently continuing. PMKID success is matched to the
+target BSSID, and a `.22000` hash file is produced when `hcxpcapngtool` is
+available.
+
+The monitoring pipeline persists each detected event immediately and moves LLM
+analysis and alert delivery to a bounded worker queue, so a slow provider cannot
+stall packet capture. Queue-full drops are counted and logged.
 
 > The Evil Twin module is not passive. Use it only on networks you own or are
 > explicitly authorized to test, and keep the engagement scope in the
@@ -555,7 +599,7 @@ DEBUG.
 | `netaresenal dashboard` | Live `rich` view of recent alerts from SQLite. `--db`, `--refresh`. |
 | `netaresenal interfaces` | List physical and USB-backed interfaces with addresses and adapter names. `--all` includes loopback/Docker/virtual interfaces. |
 | `netaresenal monitor-mode <iface>` | Enter monitor mode on a wireless interface (`--off` to revert, `--status` to report). Rebinds RTL8188EUS adapters to the `8188eu` driver first. Needs root. |
-| `netaresenal evil-twin` | Evil Twin orchestration from a monitor adapter plus a second AP adapter. `--dry-run`, `--strategy`, `--no-xterm`, `--json`. |
+| `netaresenal evil-twin` | Evil Twin orchestration from a monitor adapter plus a second AP adapter. `--dry-run` (offline), `--probe`, `--strategy`, `--no-xterm`, `--json`. |
 | `netaresenal providers` | List every LLM provider. `--check` tests all configured API keys and endpoints; `--json`, `--strict`. |
 | `netaresenal version` | Print the version. |
 
@@ -604,7 +648,7 @@ working. Run `help` inside the shell for the live list; this is the reference.
 | `packets` | `packets [seconds]` | Short live packet feed (default 10s). |
 | `interfaces` | `interfaces` | Physical/USB interfaces with addresses, mode, and default flag. |
 | `providers` | `providers [check]` | Provider table; `check` tests every key and endpoint. |
-| `wifi` | `wifi status\|setup [driver ...\|monitor on\|off]\|install\|scan [s]\|list\|target <bssid\|ssid\|n>\|kick [n]\|handshake [s]\|wpscrack [wordlist]\|eviltwins [status\|dry-run\|start]\|pcap [s]\|channel <n>\|restore` | Adapter/driver setup, AP scans, deauth, handshake capture/cracking, authorized Evil Twin, and pcaps. |
+| `wifi` | `wifi status\|setup [interface\|driver ...\|monitor on\|off]\|install\|scan [s]\|list\|target <bssid\|ssid\|n>\|kick [n]\|handshake [s]\|wpscrack [wordlist]\|eviltwins [status\|dry-run\|start]\|pcap [s]\|channel <n>\|restore` | Adapter selection/setup, AP scans, deauth, handshake capture/cracking, authorized Evil Twin, and pcaps. |
 | `validate` | `validate` | Offline config/rule/capture validation. |
 | `doctor` | `doctor` | Host tool and capture-permission check. |
 | `alert` | `alert test [low\|medium\|high\|critical]` | Send a synthetic alert through configured channels. |
@@ -733,7 +777,7 @@ Provider wire formats:
 | `storage` | `jsonl_path` | `data/events.jsonl` | Raw event JSONL path. |
 | `ui` | `theme` | `default` | Terminal theme: `default`, `dark`, `light`, `mono`, or `cyber`. |
 | `evil_twin` | `authorized` | `false` | Deprecated and ignored; kept so older config files still load. |
-| `evil_twin` | `monitor_interface` / `ap_interface` | empty | Two different adapters: monitor for deauth, managed for the rogue AP. Empty values are auto-detected. |
+| `evil_twin` | `monitor_interface` / `ap_interface` | empty | Two different adapters: monitor for deauth, managed for the rogue AP. The guided setup saves both; when the monitor role is empty, `capture.interface` is used before host autodetection. |
 | `evil_twin` | `target` | empty | Target `bssid`, `ssid`, and `channel`. In the shell the selected scan result is used automatically. |
 | `evil_twin` | `allowlist` | empty | BSSID/SSID scope warning list. |
 | `evil_twin` | `strategy` | `both` | `pmkid_first`, `evil_twin_only`, or `both`. |

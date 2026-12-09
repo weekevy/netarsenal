@@ -270,6 +270,7 @@ class EvilTwinHcxdumptoolConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     binary: str = "hcxdumptool"
+    convert_binary: str = "hcxpcapngtool"
     args: list[str] = Field(default_factory=list)
     timeout_seconds: float = Field(default=60.0, gt=0, le=3600)
 

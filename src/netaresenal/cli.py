@@ -46,7 +46,7 @@ from .evil_twin import (
     EvilTwinOptions,
     EvilTwinOrchestrator,
     EvilTwinResult,
-    autodetect_interfaces,
+    resolve_interfaces,
 )
 from .llm import PROVIDERS, build_llm_client
 from .llm.diagnostics import ProviderCheck, check_all_providers
@@ -581,13 +581,23 @@ def interfaces(
     table = Table(title="Network interfaces")
     table.add_column("Interface")
     table.add_column("Addresses", overflow="fold")
+    table.add_column("Wireless")
+    table.add_column("Mode")
     table.add_column("USB")
     table.add_column("Adapter", overflow="fold")
     table.add_column("Default")
     for info in infos:
+        wireless = interface_wireless_info(info.name)
+        mode = (
+            "monitor"
+            if wireless["monitor_mode"]
+            else ("managed" if wireless["wireless"] else "-")
+        )
         table.add_row(
             info.name,
             ", ".join(info.addresses) or "-",
+            "yes" if wireless["wireless"] else "",
+            mode,
             "yes" if info.is_usb else "",
             info.usb_name or "-",
             "yes" if info.is_default else "",
@@ -739,7 +749,13 @@ def evil_twin_command(
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
-        help="Validate adapters, config, and tools without starting the AP.",
+        help="Validate config and tools offline without starting the AP.",
+    ),
+    probe: bool = typer.Option(
+        False,
+        "--probe",
+        "--preflight",
+        help="With --dry-run, also run iw/sudo probes for adapter modes and radio support.",
     ),
     monitor_interface: str | None = typer.Option(
         None, "--monitor-interface", help="Monitor-mode adapter for recon and deauth."
@@ -775,20 +791,19 @@ def evil_twin_command(
     command drives hostapd/hostapd-mana, dnsmasq, aireplay-ng, and iptables;
     tool output is shown live in xterm windows. Missing adapters are detected
     automatically, and with no target given it scans for one and uses the
-    strongest AP.
+    strongest AP. ``--dry-run`` is offline and never scans or spawns a tool;
+    add ``--probe`` to include iw/sudo hardware checks.
     """
 
     store: EvilTwinStore | None = None
     try:
         cfg = load_config(config, env_file)
         apply_theme(console, cfg.ui.theme.value)
-        if not bssid and not ssid:
-            detected_monitor, _ = autodetect_interfaces("", "")
-            scan_interface = (
-                monitor_interface
-                or cfg.evil_twin.monitor_interface
-                or detected_monitor
-                or cfg.capture.interface
+        if not bssid and not ssid and not dry_run:
+            scan_interface, _ = resolve_interfaces(
+                monitor_interface or cfg.evil_twin.monitor_interface,
+                "",
+                preferred=cfg.capture.interface,
             )
             info = interface_wireless_info(scan_interface)
             if info["wireless"] and info["monitor_mode"]:
@@ -816,6 +831,7 @@ def evil_twin_command(
                         )
         options = EvilTwinOptions(
             dry_run=dry_run,
+            probe=probe,
             monitor_interface=monitor_interface,
             ap_interface=ap_interface,
             bssid=bssid,
@@ -828,7 +844,7 @@ def evil_twin_command(
         orchestrator = EvilTwinOrchestrator(cfg, options=options)
 
         if dry_run:
-            result = orchestrator.dry_run()
+            result = orchestrator.dry_run(probe=probe)
             _print_evil_twin_result(result, as_json=as_json)
             if result.issues:
                 raise typer.Exit(1)

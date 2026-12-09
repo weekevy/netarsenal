@@ -7,6 +7,7 @@ Credentials are only written in plaintext when the operator explicitly enables
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -22,6 +23,10 @@ class EvilTwinStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._handle = self.path.open("a", encoding="utf-8", buffering=1)
+        # Credentials are written here when explicitly enabled; keep the file
+        # private even on hosts with a permissive umask.
+        with contextlib.suppress(OSError):
+            self.path.chmod(0o600)
         self._closed = False
 
     def append(self, record: dict[str, Any]) -> None:

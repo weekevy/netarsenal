@@ -53,7 +53,12 @@ class Detector(ABC):
         return self.params.get(key, default)
 
     def _packets(self, window: Sequence[Packet]) -> list[Packet]:
-        return sorted(window, key=lambda packet: packet.timestamp)
+        """Return the window in capture order.
+
+        ``Monitor`` sorts each window once before it reaches the detectors, so
+        this helper only materializes the sequence and never re-sorts it.
+        """
+        return list(window)
 
     def _event(
         self,

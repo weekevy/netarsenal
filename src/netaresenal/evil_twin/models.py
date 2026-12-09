@@ -49,6 +49,7 @@ class EvilTwinOptions:
     """Per-run overrides supplied by the CLI or interactive shell."""
 
     dry_run: bool = False
+    probe: bool = False
     monitor_interface: str | None = None
     ap_interface: str | None = None
     bssid: str | None = None

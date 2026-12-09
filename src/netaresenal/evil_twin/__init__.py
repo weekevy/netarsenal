@@ -9,7 +9,7 @@ internals in Python.
 from __future__ import annotations
 
 from .models import Credential, EvilTwinOptions, EvilTwinResult, TargetAP
-from .orchestrator import EvilTwinOrchestrator, autodetect_interfaces
+from .orchestrator import EvilTwinOrchestrator, autodetect_interfaces, resolve_interfaces
 from .state import EvilTwinEvent, EvilTwinState, StateMachine
 
 __all__ = [
@@ -22,4 +22,5 @@ __all__ = [
     "StateMachine",
     "TargetAP",
     "autodetect_interfaces",
+    "resolve_interfaces",
 ]

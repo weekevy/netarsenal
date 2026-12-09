@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS review_feedback (
 CREATE INDEX IF NOT EXISTS idx_alerts_created_at ON alerts (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts (final_severity);
 CREATE INDEX IF NOT EXISTS idx_events_detector ON events (detector);
+CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events (timestamp DESC);
 CREATE TABLE IF NOT EXISTS review_findings (
     id TEXT PRIMARY KEY,
     created_at TEXT NOT NULL,
@@ -82,6 +83,7 @@ class Database:
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=5000")
         with self._conn:

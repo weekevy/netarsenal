@@ -57,7 +57,7 @@ from ..evil_twin import (
     EvilTwinOptions,
     EvilTwinOrchestrator,
     EvilTwinResult,
-    autodetect_interfaces,
+    resolve_interfaces,
 )
 from ..llm.diagnostics import check_all_providers
 from ..llm.providers import PROVIDERS, provider_info
@@ -174,7 +174,6 @@ class Shell:
     # -- lifecycle ---------------------------------------------------------
     def run(self, *, initial_command: str | None = None) -> None:
         self._banner()
-        self._show_location()
         if self.ctx.missing_config:
             self._print(
                 "[yellow]No configuration found; defaults loaded.[/yellow] "
@@ -292,6 +291,40 @@ class Shell:
         )
         return text
 
+    def _wifi_directory_warning(self) -> tuple[str, str]:
+        """Return a Wi-Fi warning and style matching the adapter's state."""
+
+        interface = self.ctx.config.capture.interface
+        info = interface_wireless_info(interface)
+        safety = (
+            "Active attacks need root and only work on networks you own or are "
+            "authorized to test."
+        )
+        if info["monitor_mode"]:
+            return (
+                f"Monitor mode is active on {interface}. {safety}",
+                "green",
+            )
+        fallback = self._find_monitor_interface(exclude=interface)
+        if fallback:
+            return (
+                f"{interface} is in managed mode; Wi-Fi commands use "
+                f"monitor-mode adapter {fallback}. Run `wifi setup interface` "
+                f"to make it permanent. {safety}",
+                "yellow",
+            )
+        if info["wireless"]:
+            return (
+                f"{interface} is in managed mode; run `setup` (or `scan`) to "
+                f"enable monitor mode. {safety}",
+                "yellow",
+            )
+        return (
+            f"{interface} is not a wireless interface; run "
+            f"`wifi setup interface` to choose a Wi-Fi adapter. {safety}",
+            "yellow",
+        )
+
     def _directory_listing(self, directory: Directory) -> Text:
         """Colored command list for the module currently being visited."""
 
@@ -299,14 +332,22 @@ class Shell:
         text = Text()
         text.append(f"{directory.name} — {directory.description}\n\n", style=accent)
         width = max(len(entry.name) for entry in directory.commands)
+        last_group = ""
         for entry in directory.commands:
+            if entry.group and entry.group != last_group:
+                if last_group:
+                    text.append("\n")
+                text.append(f"{entry.group}\n", style="bold")
+                last_group = entry.group
             text.append(f"  {entry.name:<{width + 2}}", style=accent)
             text.append(f" {entry.help}")
-            if entry.usage:
-                text.append(f"   usage: {entry.usage}", style="dim")
             text.append("\n")
-        if directory.warning:
-            text.append(f"\n! {directory.warning}\n", style="yellow")
+        if directory.name == "wifi":
+            warning, warning_style = self._wifi_directory_warning()
+        else:
+            warning, warning_style = directory.warning, "yellow"
+        if warning:
+            text.append(f"\n! {warning}\n", style=warning_style)
         text.append(
             "\nType `exit` to return to the main menu, or `help <command>` for usage.\n",
             style="dim",
@@ -328,24 +369,60 @@ class Shell:
                 Text("missing Wi-Fi tools: " + ", ".join(missing), style="yellow")
             )
             self._print(Text(wifi_toolkit.install_hint(missing), style="dim"))
-            return
-        interface = self.ctx.config.capture.interface
-        info = interface_wireless_info(interface)
+
+    def _find_monitor_interface(self, *, exclude: str = "") -> str:
+        """Return any host interface already running in monitor mode."""
+
+        for info in list_interfaces(include_virtual=True):
+            if info.name == exclude:
+                continue
+            state = interface_wireless_info(info.name)
+            if state["wireless"] and state["monitor_mode"]:
+                return info.name
+        return ""
+
+    def _ensure_monitor(self, iface: str) -> str | None:
+        """Return a monitor-mode adapter, enabling the saved one if needed.
+
+        Monitor mode does not survive a reboot or a new shell session, so a
+        configured adapter is re-enabled here instead of repeatedly asking the
+        operator to run setup again. An adapter already in monitor mode wins so
+        a stale ``capture.interface`` cannot hide a working radio.
+        """
+
+        if interface_wireless_info(iface)["monitor_mode"]:
+            return iface
+
+        fallback = self._find_monitor_interface(exclude=iface)
+        if fallback:
+            self._print(
+                Text(
+                    f"using monitor-mode interface {fallback} "
+                    f"({iface} is not in monitor mode)",
+                    style="dim",
+                )
+            )
+            return fallback
+
+        info = interface_wireless_info(iface)
         if not info["wireless"]:
-            self._print(
-                Text(
-                    f"{interface} is not a wireless interface; "
-                    "set capture.interface first",
-                    style="yellow",
-                )
+            self._error(
+                f"{iface} is not a wireless interface; run `wifi setup interface`"
             )
-        elif not info["monitor_mode"]:
-            self._print(
-                Text(
-                    "adapter is in managed mode; run `setup` to enable monitor mode",
-                    style="yellow",
-                )
-            )
+            return None
+
+        self._print(
+            Text(f"{iface} is not in monitor mode; enabling it...", style="dim")
+        )
+        ok, message, previous = wifi_toolkit.prepare(iface)
+        if self._wifi_nm_state == "unknown":
+            self._wifi_nm_state = previous
+        if not ok:
+            self._error(message)
+            return None
+        self._wifi_monitor_active = True
+        self._ok(message)
+        return iface
 
     def _leave_directory(self) -> None:
         if not self._path:
@@ -360,11 +437,6 @@ class Shell:
         text.append("netaresenal", style=f"bold {color}")
         text.append(f" {__version__}", style="dim")
         text.append(f"  ·  {tagline}\n", style=color)
-        text.append("Type ", style="dim")
-        text.append("help", style="bold")
-        text.append(" for commands, ", style="dim")
-        text.append("quit", style="bold")
-        text.append(" to exit.", style="dim")
         self._print(text)
 
     def _shutdown(self) -> None:
@@ -993,17 +1065,19 @@ class Shell:
         if reset_target:
             self._wifi_target = None
         table = Table(title="Access points", box=None)
+        table.add_column("", justify="right")
         table.add_column("SSID")
         table.add_column("BSSID")
         table.add_column("Channel", justify="right")
         table.add_column("Signal", justify="right")
-        for ap in aps:
+        for index, ap in enumerate(aps, start=1):
             signal = (
                 f"{ap['signal']:.0f} dBm"
                 if isinstance(ap.get("signal"), (int, float))
                 else "-"
             )
             table.add_row(
+                Text(str(index)),
                 Text(str(ap.get("ssid") or "<hidden>")),
                 Text(str(ap.get("bssid") or "")),
                 Text(str(ap.get("channel") or "-")),
@@ -1011,13 +1085,17 @@ class Shell:
             )
         self._print(table)
         self._print(
-            Text("select one with `target <bssid>` or `target <ssid>`", style="dim")
+            Text(
+                "select one with `target <n>`, `target <bssid>`, or `target <ssid>`",
+                style="dim",
+            )
         )
 
     def command_wifi(self, args: list[str]) -> None:
         if not args:
             self._print(
-                "usage: wifi status|setup [driver|monitor]|install|scan [s]|list|"
+                "usage: wifi status|setup [interface|driver|monitor]|install|"
+                "scan [s]|list|"
                 "target <bssid|ssid|n>|kick [n]|handshake [s]|wpscrack [wordlist]|"
                 "eviltwins [status|dry-run|start]|pcap [s]|channel <n>|restore"
             )
@@ -1035,6 +1113,9 @@ class Shell:
             text.append(
                 f"mode: {'monitor' if info['monitor_mode'] else 'managed'}\n"
             )
+            fallback = self._find_monitor_interface(exclude=iface)
+            if fallback:
+                text.append(f"monitor radio: {fallback}\n")
             driver = interface_driver(iface)
             text.append(f"driver: {driver or 'unknown'}\n")
             text.append(
@@ -1060,6 +1141,14 @@ class Shell:
                 self._print(Text(wifi_toolkit.install_hint(missing), style="dim"))
         elif sub in {"setup", "prepare"}:
             if not rest:
+                if not interface_wireless_info(iface)["wireless"] and sys.stdin.isatty():
+                    chosen = self._choose_configured_interface()
+                    if chosen:
+                        iface = chosen
+                elif interface_wireless_info(iface)["monitor_mode"]:
+                    self._wifi_monitor_active = True
+                    self._ok(f"monitor mode already active on {iface}")
+                    return
                 self._print(
                     Text(
                         "preparing adapter, driver, and monitor mode...", style="dim"
@@ -1074,6 +1163,14 @@ class Shell:
                     self._error(message)
                 return
             action, options = rest[0].lower(), rest[1:]
+            if action == "interface":
+                chosen = options[0] if options else self._choose_configured_interface()
+                if not chosen:
+                    return
+                self._apply_capture_interface(chosen)
+                ok, message = self.ctx.save()
+                (self._ok if ok else self._error)(message)
+                return
             if action == "driver":
                 if not options:
                     current = interface_driver(iface)
@@ -1120,20 +1217,17 @@ class Shell:
                 (self._ok if ok else self._error)(message)
             else:
                 self._print(
-                    "usage: wifi setup [driver [preferred|fallback|<name>] | "
-                    "monitor on|off]"
+                    "usage: wifi setup [interface [name] | "
+                    "driver [preferred|fallback|<name>] | monitor on|off]"
                 )
         elif sub == "scan":
             seconds = self._wifi_seconds(rest, wifi_toolkit.DEFAULT_SCAN_SECONDS)
             if seconds is None:
                 return
-            info = interface_wireless_info(iface)
-            if not info["wireless"]:
-                self._error(f"{iface} is not a wireless interface")
+            monitor_iface = self._ensure_monitor(iface)
+            if monitor_iface is None:
                 return
-            if not info["monitor_mode"]:
-                self._error("interface is not in monitor mode; run `setup` first")
-                return
+            iface = monitor_iface
             popup = wifi_toolkit.xterm_scan_available()
             window = " in an xterm window" if popup else ""
             self._print(
@@ -1198,6 +1292,10 @@ class Shell:
             target = self._wifi_target_or_error()
             if target is None:
                 return
+            monitor_iface = self._ensure_monitor(iface)
+            if monitor_iface is None:
+                return
+            iface = monitor_iface
             count = self._wifi_count(rest, wifi_toolkit.DEFAULT_DEAUTH_COUNT)
             channel = target.get("channel")
             ok, message = wifi_toolkit.deauth(
@@ -1211,6 +1309,10 @@ class Shell:
             target = self._wifi_target_or_error()
             if target is None:
                 return
+            monitor_iface = self._ensure_monitor(iface)
+            if monitor_iface is None:
+                return
+            iface = monitor_iface
             seconds = self._wifi_seconds(
                 rest, wifi_toolkit.DEFAULT_HANDSHAKE_SECONDS
             )
@@ -1246,6 +1348,10 @@ class Shell:
             channel = target.get("channel")
             path = self._wifi_handshake
             if path is None or not path.exists() or self._wifi_handshake_bssid != bssid:
+                monitor_iface = self._ensure_monitor(iface)
+                if monitor_iface is None:
+                    return
+                iface = monitor_iface
                 self._print(
                     Text(
                         "capturing a handshake, then cracking it with "
@@ -1277,6 +1383,10 @@ class Shell:
             target = self._wifi_target_or_error()
             if target is None:
                 return
+            monitor_iface = self._ensure_monitor(iface)
+            if monitor_iface is None:
+                return
+            iface = monitor_iface
             seconds = self._wifi_seconds(rest, wifi_toolkit.DEFAULT_PCAP_SECONDS)
             if seconds is None:
                 return
@@ -1301,6 +1411,10 @@ class Shell:
             except ValueError:
                 self._error(f"invalid channel {rest[0]!r}")
                 return
+            monitor_iface = self._ensure_monitor(iface)
+            if monitor_iface is None:
+                return
+            iface = monitor_iface
             ok, message = set_channel(iface, channel)
             (self._ok if ok else self._error)(message)
         elif sub in {"restore", "cleanup"}:
@@ -1326,18 +1440,19 @@ class Shell:
                 "[--monitor IFACE] [--ap IFACE] "
                 "[--bssid BSSID] [--ssid SSID] [--channel N] "
                 "[--strategy pmkid_first|evil_twin_only|both] "
-                "[--no-xterm] [--log-credentials]"
+                "[--probe] [--no-xterm] [--log-credentials]"
             )
             return
 
         options = self._wifi_evil_twin_options(rest)
         if options is None:
             return
-        self._wifi_evil_twin_resolve_target(options)
         dry_run = action in {"dry-run", "dryrun", "check"}
+        # A dry run must stay fast and must not start a scan or an attack tool.
+        self._wifi_evil_twin_resolve_target(options, allow_scan=not dry_run)
         if dry_run:
             orchestrator = EvilTwinOrchestrator(self.ctx.config, options=options)
-            result = orchestrator.dry_run()
+            result = orchestrator.dry_run(probe=options.probe)
             self._evil_twin_result = result
             self._wifi_evil_twin_result(result)
             return
@@ -1371,6 +1486,8 @@ class Shell:
                 options.open_xterm = False
             elif token == "--xterm":
                 options.open_xterm = True
+            elif token in {"--probe", "--preflight"}:
+                options.probe = True
             elif token == "--log-credentials":
                 options.log_credentials = True
             elif token in {
@@ -1416,7 +1533,9 @@ class Shell:
             index += 1
         return options
 
-    def _wifi_evil_twin_resolve_target(self, options: EvilTwinOptions) -> None:
+    def _wifi_evil_twin_resolve_target(
+        self, options: EvilTwinOptions, *, allow_scan: bool = True
+    ) -> None:
         """Derive the target network from the scan result, scanning if needed."""
 
         if options.bssid and options.ssid and options.channel is not None:
@@ -1433,6 +1552,15 @@ class Shell:
                     )
                 )
         if target is None:
+            if not allow_scan:
+                self._print(
+                    Text(
+                        "no target selected; pass --bssid/--ssid/--channel "
+                        "or run a scan first",
+                        style="dim",
+                    )
+                )
+                return
             target = self._wifi_evil_twin_auto_scan(options)
         if target is None:
             return
@@ -1451,25 +1579,15 @@ class Shell:
     ) -> dict[str, object] | None:
         """Scan for a target when the shell has no scan results yet."""
 
-        detected, _ = autodetect_interfaces("", "")
-        interface = (
-            options.monitor_interface
-            or self.ctx.config.evil_twin.monitor_interface
-            or detected
-            or self.ctx.config.capture.interface
+        interface, _ = resolve_interfaces(
+            options.monitor_interface or self.ctx.config.evil_twin.monitor_interface,
+            "",
+            preferred=self.ctx.config.capture.interface,
         )
-        info = interface_wireless_info(interface)
-        if not info["wireless"]:
+        monitor_iface = self._ensure_monitor(interface)
+        if monitor_iface is None:
             return None
-        if not info["monitor_mode"]:
-            self._print(
-                Text(
-                    f"{interface} is not in monitor mode; run `wifi setup monitor on` "
-                    "to auto-detect a target",
-                    style="yellow",
-                )
-            )
-            return None
+        interface = monitor_iface
 
         seconds = wifi_toolkit.DEFAULT_SCAN_SECONDS
         self._print(
@@ -1499,20 +1617,18 @@ class Shell:
         config = self.ctx.config.evil_twin
         target = config.target
         selected = self._wifi_target or {}
-        detected_monitor, detected_ap = autodetect_interfaces(
-            config.monitor_interface, config.ap_interface
+        monitor, ap = resolve_interfaces(
+            config.monitor_interface,
+            config.ap_interface,
+            preferred=self.ctx.config.capture.interface,
         )
         bssid = target.bssid or str(selected.get("bssid") or "")
         ssid = target.ssid or str(selected.get("ssid") or "") or config.hostapd.ssid
         channel = target.channel or selected.get("channel") or config.hostapd.channel
         text = Text()
         text.append("evil twin\n", style="bold")
-        text.append(
-            f"monitor interface: {config.monitor_interface or detected_monitor or 'not detected'}\n"
-        )
-        text.append(
-            f"AP interface: {config.ap_interface or detected_ap or 'not detected'}\n"
-        )
+        text.append(f"monitor interface: {monitor or 'not detected'}\n")
+        text.append(f"AP interface: {ap or 'not detected'}\n")
         text.append(f"target: {ssid} ")
         text.append(f"({bssid or 'no BSSID'}) channel {channel}\n")
         text.append(f"strategy: {config.strategy.value}\n")
@@ -1723,22 +1839,150 @@ class Shell:
         except (KeyboardInterrupt, EOFError):
             self._print("\n[dim]setup cancelled[/dim]")
 
+    def _interface_choices(self) -> list[Any]:
+        """Return selectable physical/Wi-Fi interfaces for the setup prompts."""
+
+        infos = list_interfaces(include_virtual=True)
+        return [
+            info
+            for info in infos
+            if info.name != "lo"
+            and (info.is_physical or interface_wireless_info(info.name)["wireless"])
+        ]
+
+    def _interface_label(self, info: Any) -> str:
+        state = interface_wireless_info(info.name)
+        if state["wireless"]:
+            role = "Wi-Fi, monitor" if state["monitor_mode"] else "Wi-Fi, managed"
+        else:
+            role = "wired"
+        details: list[str] = []
+        if info.usb_name:
+            details.append(info.usb_name)
+        if info.addresses:
+            details.append(", ".join(info.addresses))
+        suffix = f" — {'; '.join(details)}" if details else ""
+        return f"{info.name} ({role}){suffix}"
+
+    def _print_interface_choices(self, infos: list[Any]) -> None:
+        self._print(Text("Interfaces:"))
+        for index, info in enumerate(infos, 1):
+            self._print(Text(f"  {index}. {self._interface_label(info)}"))
+
+    def _choose_interface(
+        self,
+        pt_prompt: Any,
+        label: str,
+        default: str,
+        infos: list[Any],
+        *,
+        allow_blank: bool = False,
+    ) -> str:
+        """Prompt for an interface by number or name, returning its name."""
+
+        names = [info.name for info in infos]
+        shown_default = default or ("none" if allow_blank else "")
+        while True:
+            raw = pt_prompt(
+                f"{label} [# or name] [{shown_default}]: ", default=default
+            ).strip()
+            if not raw:
+                return default
+            if raw.isdigit():
+                index = int(raw)
+                if 1 <= index <= len(infos):
+                    return names[index - 1]
+                self._error(f"choose a number between 1 and {len(infos)}")
+                continue
+            if raw in names:
+                return raw
+            self._error(f"unknown interface {raw!r}; choose a number or name")
+
+    def _apply_capture_interface(self, name: str) -> None:
+        """Set the capture adapter and keep the Evil Twin monitor role in sync."""
+
+        old = self.ctx.config.capture.interface
+        self.ctx.config = _apply_set_checked(self.ctx, "capture.interface", name)
+        monitor = self.ctx.config.evil_twin.monitor_interface
+        if not monitor or monitor == old:
+            self.ctx.config = _apply_set_checked(
+                self.ctx, "evil_twin.monitor_interface", name
+            )
+
+    def _choose_configured_interface(self) -> str:
+        """List interfaces and persist an explicitly chosen capture adapter."""
+
+        infos = self._interface_choices()
+        if not infos:
+            self._error("no network interfaces detected")
+            return ""
+        from prompt_toolkit import prompt as pt_prompt
+
+        self._print_interface_choices(infos)
+        chosen = self._choose_interface(
+            pt_prompt,
+            "capture interface",
+            self.ctx.config.capture.interface,
+            infos,
+        )
+        if not chosen or chosen == self.ctx.config.capture.interface:
+            return self.ctx.config.capture.interface
+        self._apply_capture_interface(chosen)
+        ok, message = self.ctx.save()
+        (self._ok if ok else self._error)(message)
+        return chosen
+
     def _guided_setup(self, pt_prompt: Any) -> None:
         self._print("netaresenal first-run setup (Ctrl+C cancels)")
 
-        infos = list_interfaces()
+        infos = self._interface_choices()
         if infos:
-            self._print(Text("Interfaces:"))
-            for interface in infos:
-                self._print(
-                    Text(
-                        f"  {interface.name}  "
-                        f"({', '.join(interface.addresses) or 'no address'})"
-                    )
+            self._print_interface_choices(infos)
+            iface = self._choose_interface(
+                pt_prompt,
+                "capture interface",
+                self.ctx.config.capture.interface,
+                infos,
+            )
+            if iface and iface != self.ctx.config.capture.interface:
+                self._apply_capture_interface(iface)
+            else:
+                iface = self.ctx.config.capture.interface
+
+            self._print(
+                Text(
+                    "Evil Twin uses a monitor radio and a separate AP radio; "
+                    "pick the adapters to use.",
+                    style="dim",
                 )
-            default = self.ctx.config.capture.interface
-            iface = pt_prompt(f"interface [{default}]: ", default=default).strip() or default
-            self.ctx.config = _apply_set_checked(self.ctx, "capture.interface", iface)
+            )
+            monitor = self._choose_interface(
+                pt_prompt,
+                "evil twin monitor interface",
+                self.ctx.config.evil_twin.monitor_interface or iface,
+                infos,
+            )
+            self.ctx.config = _apply_set_checked(
+                self.ctx, "evil_twin.monitor_interface", monitor
+            )
+            wireless = [
+                info.name
+                for info in infos
+                if interface_wireless_info(info.name)["wireless"]
+            ]
+            ap_default = self.ctx.config.evil_twin.ap_interface or next(
+                (name for name in wireless if name != monitor), ""
+            )
+            ap = self._choose_interface(
+                pt_prompt,
+                "evil twin AP interface",
+                ap_default,
+                infos,
+                allow_blank=True,
+            )
+            self.ctx.config = _apply_set_checked(
+                self.ctx, "evil_twin.ap_interface", ap
+            )
 
         provider = pt_prompt(
             "provider (ollama|openai|deepseek|anthropic|custom): ",

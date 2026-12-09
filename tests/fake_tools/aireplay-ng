@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Fake aireplay-ng for the Evil Twin simulation tests."""
+
+from __future__ import annotations
+
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+args = sys.argv[1:]
+count = 0
+if "--deauth" in args:
+    try:
+        count = int(args[args.index("--deauth") + 1])
+    except (IndexError, ValueError):
+        count = 0
+
+if count == 0:
+    while True:
+        time.sleep(0.2)
+time.sleep(0.1)
+sys.exit(0)

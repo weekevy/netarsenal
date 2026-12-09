@@ -127,6 +127,7 @@ class ModuleCommand:
     prefix: tuple[str, ...] = ()
     usage: str = ""
     subcommands: dict[str, str] = field(default_factory=dict)
+    group: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,23 +153,50 @@ DIRECTORY_TABLE: tuple[Directory, ...] = (
         "wifi",
         "Monitor mode, access-point scans, deauth, handshakes, and pcaps.",
         (
-            ModuleCommand("status", "Report adapter, driver, mode, and tools.", "wifi", ("status",)),
+            ModuleCommand(
+                "status",
+                "Report adapter, driver, mode, and tools.",
+                "wifi",
+                ("status",),
+                group="Adapter",
+            ),
             ModuleCommand(
                 "setup",
                 "Check adapter, switch driver, release NetworkManager, toggle monitor.",
                 "wifi",
                 ("setup",),
-                usage="setup [driver [preferred|fallback|<name>] | monitor on|off]",
+                usage=(
+                    "setup [interface [name] | "
+                    "driver [preferred|fallback|<name>] | monitor on|off]"
+                ),
                 subcommands={
+                    "interface": "list and choose the capture adapter",
                     "driver": "show or switch the kernel driver",
                     "monitor": "enable or disable monitor mode",
                 },
+                group="Adapter",
             ),
             ModuleCommand(
                 "install",
                 "List missing Wi-Fi tools and install hints.",
                 "wifi",
                 ("install",),
+                group="Adapter",
+            ),
+            ModuleCommand(
+                "channel",
+                "Lock the monitor interface to one channel.",
+                "wifi",
+                ("channel",),
+                usage="channel <n>",
+                group="Adapter",
+            ),
+            ModuleCommand(
+                "restore",
+                "Return the adapter to managed mode and restore NetworkManager.",
+                "wifi",
+                ("restore",),
+                group="Adapter",
             ),
             ModuleCommand(
                 "scan",
@@ -176,14 +204,22 @@ DIRECTORY_TABLE: tuple[Directory, ...] = (
                 "wifi",
                 ("scan",),
                 usage="scan [seconds]",
+                group="Recon",
             ),
-            ModuleCommand("list", "Show the access points from the last scan.", "wifi", ("list",)),
+            ModuleCommand(
+                "list",
+                "Show the access points from the last scan.",
+                "wifi",
+                ("list",),
+                group="Recon",
+            ),
             ModuleCommand(
                 "target",
                 "Select an access point from the last scan.",
                 "wifi",
                 ("target",),
                 usage="target <bssid|ssid|n>",
+                group="Recon",
             ),
             ModuleCommand(
                 "kick",
@@ -191,6 +227,7 @@ DIRECTORY_TABLE: tuple[Directory, ...] = (
                 "wifi",
                 ("kick",),
                 usage="kick [count]",
+                group="Capture & attacks",
             ),
             ModuleCommand(
                 "handshake",
@@ -198,6 +235,7 @@ DIRECTORY_TABLE: tuple[Directory, ...] = (
                 "wifi",
                 ("handshake",),
                 usage="handshake [seconds]",
+                group="Capture & attacks",
             ),
             ModuleCommand(
                 "wpscrack",
@@ -205,6 +243,7 @@ DIRECTORY_TABLE: tuple[Directory, ...] = (
                 "wifi",
                 ("wpscrack",),
                 usage="wpscrack [wordlist]",
+                group="Capture & attacks",
             ),
             ModuleCommand(
                 "eviltwins",
@@ -214,13 +253,15 @@ DIRECTORY_TABLE: tuple[Directory, ...] = (
                 usage=(
                     "eviltwins status|dry-run|start "
                     "[--monitor IFACE] [--ap IFACE] [--bssid BSSID] "
-                    "[--ssid SSID] [--channel N] [--strategy ...]"
+                    "[--ssid SSID] [--channel N] [--strategy ...] "
+                    "[--probe] [--no-xterm] [--log-credentials]"
                 ),
                 subcommands={
                     "status": "show the configured target and last result",
-                    "dry-run": "validate adapters, tools, and target",
+                    "dry-run": "validate config/tools offline; --probe adds hardware checks",
                     "start": "run the session",
                 },
+                group="Capture & attacks",
             ),
             ModuleCommand(
                 "pcap",
@@ -228,25 +269,8 @@ DIRECTORY_TABLE: tuple[Directory, ...] = (
                 "wifi",
                 ("pcap",),
                 usage="pcap [seconds]",
+                group="Capture & attacks",
             ),
-            ModuleCommand(
-                "channel",
-                "Lock the monitor interface to one channel.",
-                "wifi",
-                ("channel",),
-                usage="channel <n>",
-            ),
-            ModuleCommand(
-                "restore",
-                "Return the adapter to managed mode and restore NetworkManager.",
-                "wifi",
-                ("restore",),
-            ),
-        ),
-        warning=(
-            "Run `setup` first to check the adapter and enable monitor mode. "
-            "Active attacks need root and only work on networks you own or are "
-            "authorized to test."
         ),
     ),
     Directory(

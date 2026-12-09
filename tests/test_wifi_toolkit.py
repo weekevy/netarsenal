@@ -96,6 +96,20 @@ def test_xterm_font_uses_override(monkeypatch) -> None:
     assert wifi_toolkit.xterm_font() == ("JetBrains Mono", 12)
 
 
+def test_xterm_font_caps_auto_detected_size(monkeypatch) -> None:
+    monkeypatch.delenv("NETARESENAL_WIFI_XTERM_FONT", raising=False)
+    monkeypatch.setattr(
+        wifi_toolkit,
+        "_find_tool",
+        lambda name: "/usr/bin/gsettings" if name == "gsettings" else None,
+    )
+    monkeypatch.setattr(
+        wifi_toolkit, "_quiet_output", lambda *args, **kwargs: "'Ubuntu Mono 16'"
+    )
+
+    assert wifi_toolkit.xterm_font() == ("Ubuntu Mono", wifi_toolkit.XTERM_FONT_SIZE)
+
+
 def test_xterm_font_falls_back_to_monospace(monkeypatch) -> None:
     monkeypatch.delenv("NETARESENAL_WIFI_XTERM_FONT", raising=False)
     monkeypatch.delenv("NETSENTINEL_WIFI_XTERM_FONT", raising=False)
@@ -109,13 +123,43 @@ def test_parse_font_spec_splits_family_and_size() -> None:
     assert wifi_toolkit._parse_font_spec("Monospace") == ("Monospace", None)
 
 
-def test_xterm_script_tees_output_and_holds_the_window(tmp_path: Path) -> None:
+def test_xterm_script_uses_a_pty_and_holds_the_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        wifi_toolkit,
+        "_find_tool",
+        lambda name: "/usr/bin/script" if name == "script" else None,
+    )
     log = tmp_path / "tool.log"
     script = wifi_toolkit._xterm_script("echo hello", log)
 
-    assert "tee" in script
+    assert "/usr/bin/script" in script
+    assert "-c 'echo hello'" in script
+    assert str(log) in script
     assert "read -r -t 8" in script
     assert "exit $status" in script
+
+
+def test_xterm_script_keeps_live_output_without_a_pty_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(wifi_toolkit, "_find_tool", lambda name: None)
+    script = wifi_toolkit._xterm_script("echo hello", tmp_path / "tool.log")
+
+    # Piping would hide full-screen tool output, so the fallback stays direct.
+    assert "echo hello" in script
+    assert "tee" not in script
+
+
+def test_clean_tool_output_drops_pty_headers_and_ansi() -> None:
+    raw = (
+        'Script started on 2026-12-09 [COMMAND="sudo airodump-ng"]\n'
+        "\x1b[2J\x1b[H\nsudo: a password is required\r\n"
+        'Script done on 2026-12-09 [COMMAND_EXIT_CODE="1"]\n'
+    )
+
+    assert wifi_toolkit._clean_tool_output(raw) == "sudo: a password is required"
 
 
 def test_xterm_scan_available_requires_display(monkeypatch) -> None:
@@ -218,10 +262,13 @@ def test_scan_with_xterm_reports_root_error(monkeypatch, tmp_path: Path) -> None
     class FakeProcess:
         def __init__(self, command: list[str], **kwargs: object) -> None:
             script = command[-1]
-            log = re.search(r"tee (\S+)", script)
+            log = re.search(r"-c .+ (\S+\.err)$", script, re.MULTILINE)
             assert log is not None
             Path(log.group(1)).write_text(
-                "sudo: a password is required\n", encoding="utf-8"
+                "Script started on now\n"
+                "sudo: a password is required\n"
+                'Script done on now [COMMAND_EXIT_CODE="1"]\n',
+                encoding="utf-8",
             )
 
         def wait(self, timeout: int | None = None) -> int:

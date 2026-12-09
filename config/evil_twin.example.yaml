@@ -13,6 +13,8 @@ evil_twin:
   # Dual-adapter setup:
   #   monitor_interface: monitor mode (recon + deauth)
   #   ap_interface:      managed adapter used for the rogue AP
+  # Leave them empty to fall back to capture.interface (monitor role) and
+  # host autodetection. `wifi setup` / guided `setup` writes both explicitly.
   monitor_interface: wlan1
   ap_interface: wlan2
 
@@ -68,6 +70,8 @@ evil_twin:
 
   hcxdumptool:
     binary: hcxdumptool
+    # Used to convert pcapng to a .22000 hash file when available.
+    convert_binary: hcxpcapngtool
     # Extra arguments are appended verbatim; useful for version-specific
     # filters or status flags.
     args: []

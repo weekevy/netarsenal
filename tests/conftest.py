@@ -7,6 +7,9 @@ from collections.abc import Iterator
 
 import pytest
 
+from netaresenal.capture import interfaces as interface_module
+from netaresenal.capture import network as network_module
+
 ENV_KEYS = (
     "LLM_PROVIDER",
     "OLLAMA_BASE_URL",
@@ -37,6 +40,8 @@ def _isolated_environment() -> Iterator[None]:
     previous = os.environ.copy()
     for key in ENV_KEYS:
         os.environ.pop(key, None)
+    interface_module.clear_interface_cache()
+    network_module.clear_wireless_info_cache()
     try:
         yield
     finally:

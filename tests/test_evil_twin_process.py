@@ -14,6 +14,7 @@ from netaresenal.evil_twin.process import (
     format_command,
     run_tool,
     spawn_tool,
+    tail_log,
 )
 
 
@@ -57,3 +58,11 @@ def test_find_tool_and_format_command() -> None:
     assert find_tool("definitely-not-a-real-tool") is None
     assert find_tool(sys.executable) is not None
     assert format_command(["hostapd", "ap.conf"]) == "hostapd ap.conf"
+
+
+def test_tail_log_returns_recent_lines(tmp_path: Path) -> None:
+    log_path = tmp_path / "tool.log"
+    log_path.write_text("one\ntwo\nthree\n", encoding="utf-8")
+
+    assert tail_log(log_path, lines=2) == "two | three"
+    assert tail_log(tmp_path / "missing.log") == ""

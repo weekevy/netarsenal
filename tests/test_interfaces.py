@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import netaresenal.capture.interfaces as interfaces
 from netaresenal.capture.interfaces import (
     InterfaceInfo,
@@ -83,3 +85,27 @@ def test_list_interfaces_can_include_virtual(monkeypatch: object) -> None:
     monkeypatch.setattr(interfaces, "_is_physical_interface", lambda name: name != "lo")  # type: ignore[attr-defined]
 
     assert [info.name for info in list_interfaces(include_virtual=True)] == ["eth0", "lo"]
+
+
+def test_list_interfaces_is_cached_until_cleared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(interfaces.socket, "if_nameindex", lambda: [(1, "eth0")])
+    monkeypatch.setattr(interfaces, "_address_map", lambda: calls.append("addrs") or {})
+    monkeypatch.setattr(interfaces, "_default_interface", lambda: "eth0")
+    monkeypatch.setattr(interfaces, "_is_physical_interface", lambda name: True)
+    monkeypatch.setattr(interfaces, "_usb_adapter_name", lambda name: "")
+    interfaces.clear_interface_cache()
+
+    first = interfaces.list_interfaces()
+    second = interfaces.list_interfaces()
+
+    assert [info.name for info in first] == ["eth0"]
+    assert first == second
+    assert calls == ["addrs"]
+
+    interfaces.clear_interface_cache()
+    interfaces.list_interfaces()
+
+    assert calls == ["addrs", "addrs"]

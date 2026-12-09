@@ -226,3 +226,20 @@ def test_alert_text_contains_operator_context() -> None:
     assert "Source:" in text
     assert "Recommended action:" in text
     assert "Confidence: 100%" in text
+
+
+def test_database_uses_wal_normal_sync_and_timestamp_index(tmp_path: Path) -> None:
+    db = Database(tmp_path / "netaresenal.db")
+    try:
+        indexes = {
+            row[0]
+            for row in db._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        assert "idx_events_timestamp" in indexes
+        assert db._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        # SQLite's NORMAL synchronous mode is 1.
+        assert db._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+    finally:
+        db.close()
