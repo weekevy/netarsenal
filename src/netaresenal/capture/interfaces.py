@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _INTERFACE_CACHE_TTL_SECONDS = 2.0
-_interface_cache: dict[bool, tuple[float, tuple["InterfaceInfo", ...]]] = {}
+_interface_cache: dict[bool, tuple[float, tuple[InterfaceInfo, ...]]] = {}
 _interface_cache_lock = threading.Lock()
 
 

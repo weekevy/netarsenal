@@ -245,7 +245,7 @@ def test_shell_module_help_and_unknown_command(
     assert shell._prompt() == "netaresenal/wifi > "
 
 
-def test_shell_module_shows_banner_and_warning(
+def test_shell_wifi_menu_shows_adapter_state(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -297,19 +297,6 @@ def test_other_module_menus_have_no_group_titles(
     output = capsys.readouterr().out
     assert "Adapter" not in output
     assert "Capture & attacks" not in output
-
-
-def test_banner_does_not_print_the_help_menu(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
-
-    shell._banner()
-
-    output = capsys.readouterr().out
-    assert "netaresenal" in output
-    assert "help" not in output.lower()
-    assert "interactive shell" not in output.lower()
 
 
 def test_shell_main_menu_has_no_trailing_slashes(

@@ -341,11 +341,10 @@ The prompt is Metasploit-style: `netaresenal > ` at the main menu and
 `netaresenal/wifi > ` inside a module, with the current directory in red.
 Module and command names are bold, warnings are yellow, and
 `clear` wipes both the screen and the scrollback and leaves a blank screen with
-just the prompt; it does not reprint a banner, module listing, or help text.
+just the prompt; it does not reprint the module listing or help text.
 
 Ctrl+C never closes the shell: at the prompt it prints a reminder to type
-`exit` to leave the current module or `quit` to close the shell. The banner
-rotates through a few one-line variants on each launch and on `clear`. Set
+`exit` to leave the current module or `quit` to close the shell. Set
 `NO_COLOR=1` to disable colors.
 
 ### Wi-Fi toolkit

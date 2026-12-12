@@ -163,6 +163,22 @@ def test_interface_wireless_info_missing(tmp_path: Path) -> None:
     assert info == {"wireless": False, "monitor_mode": False}
 
 
+def test_interface_wireless_info_is_cached_until_cleared(tmp_path: Path) -> None:
+    iface = tmp_path / "wlx1"
+    iface.mkdir()
+    (iface / "wireless").mkdir()
+    (iface / "type").write_text("1\n")
+    network.clear_wireless_info_cache()
+
+    assert interface_wireless_info("wlx1", sysfs_base=tmp_path)["monitor_mode"] is False
+
+    (iface / "type").write_text("803\n")
+    assert interface_wireless_info("wlx1", sysfs_base=tmp_path)["monitor_mode"] is False
+
+    network.clear_wireless_info_cache()
+    assert interface_wireless_info("wlx1", sysfs_base=tmp_path)["monitor_mode"] is True
+
+
 def test_interface_driver_resolves_symlink(tmp_path: Path) -> None:
     net = tmp_path / "net" / "wlx1"
     (net / "device").mkdir(parents=True)

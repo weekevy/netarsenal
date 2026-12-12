@@ -31,9 +31,10 @@ class Event(BaseModel):
 class Detector(ABC):
     """Base class for pure-ish window detectors.
 
-    Detectors receive an immutable snapshot of a packet window and return zero
-    or more Events.  They may keep small bounded baselines between windows
-    (traffic_spike, arp_spoof), but must never touch global state.
+    Detectors receive an immutable snapshot of a packet window in timestamp
+    order and return zero or more Events.  They may keep small bounded
+    baselines between windows (traffic_spike, arp_spoof), but must never touch
+    global state.
     """
 
     name: ClassVar[str] = "base"

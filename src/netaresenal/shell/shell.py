@@ -11,7 +11,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import random
 import shlex
 import subprocess
 import sys
@@ -88,18 +87,6 @@ _SEVERITY_STYLE = {
 _ROOT_PROMPT = "netaresenal"
 _PROMPT_STYLE = "bold ansired"
 
-# A small rotating banner: one is picked at random on launch and whenever the
-# screen is cleared, so repeated sessions do not look identical.
-_BANNERS = (
-    ("watch the wire.", "cyan"),
-    ("signal, not noise.", "bright_cyan"),
-    ("see it before it spreads.", "green"),
-    ("your network, in focus.", "magenta"),
-    ("detect · explain · alert.", "bright_green"),
-    ("quiet until it matters.", "yellow"),
-    ("every packet tells a story.", "bright_blue"),
-)
-
 
 def _make_console() -> Console:
     """Build a console that never leaks escape codes into non-terminal output."""
@@ -173,7 +160,6 @@ class Shell:
 
     # -- lifecycle ---------------------------------------------------------
     def run(self, *, initial_command: str | None = None) -> None:
-        self._banner()
         if self.ctx.missing_config:
             self._print(
                 "[yellow]No configuration found; defaults loaded.[/yellow] "
@@ -431,14 +417,6 @@ class Shell:
         self._print()
         self._show_location()
 
-    def _banner(self) -> None:
-        tagline, color = random.choice(_BANNERS)
-        text = Text()
-        text.append("netaresenal", style=f"bold {color}")
-        text.append(f" {__version__}", style="dim")
-        text.append(f"  ·  {tagline}\n", style=color)
-        self._print(text)
-
     def _shutdown(self) -> None:
         self._running = False
         self._ticker_stop.set()
@@ -563,7 +541,7 @@ class Shell:
             sys.stdout.write("\033[2J\033[3J\033[H")
             sys.stdout.flush()
         # Intentionally print nothing: `clear` leaves a blank screen with just
-        # the prompt, not a banner or the module help listing.
+        # the prompt, not the module help listing.
 
     def command_quit(self, args: list[str]) -> None:
         self._running = False
