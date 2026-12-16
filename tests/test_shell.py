@@ -1027,3 +1027,287 @@ def test_shell_parse_seconds_clamps() -> None:
 def test_shell_local_time_formats_iso() -> None:
     assert Shell._local_time("2026-11-30T11:46:50Z").count(":") == 2
     assert Shell._local_time("not-a-date") == "not-a-date"
+
+
+class _FakeSniffRunner:
+    """Minimal capture backend that yields a fixed packet list then stops."""
+
+    def __init__(self, packets: list[object]) -> None:
+        self._packets = list(packets)
+        self.started = False
+        self.stopped = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def read(self, timeout: float = 1.0) -> object | None:
+        if self._packets:
+            return self._packets.pop(0)
+        return None
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+def test_shell_sniff_worker_streams_and_records(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from netaresenal.capture.packet_parser import Packet
+    from netaresenal.shell import shell as shell_module
+
+    packets: list[object] = [
+        Packet(
+            timestamp=1.0,
+            src_ip="10.0.0.1",
+            dst_ip="10.0.0.2",
+            src_port=1234,
+            dst_port=443,
+            protocol="TCP",
+            length=120,
+        ),
+        Packet(
+            timestamp=2.0,
+            src_ip="10.0.0.1",
+            dst_ip="10.0.0.3",
+            protocol="UDP",
+            length=80,
+        ),
+    ]
+    runner = _FakeSniffRunner(packets)
+
+    def fake_read(timeout: float = 1.0) -> object | None:
+        packet = _FakeSniffRunner.read(runner, timeout)
+        if packet is None:
+            shell._sniff_stop.set()
+        return packet
+
+    monkeypatch.setattr(shell_module, "create_runner", lambda capture: runner)
+    monkeypatch.setattr(runner, "read", fake_read)
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._sniff_stop.clear()
+
+    shell._sniff_worker("eth0", "ip")
+
+    assert runner.started is True
+    assert runner.stopped is True
+    assert shell._sniff_count == 2
+    assert shell._sniff_bytes == 200
+    assert shell._sniff_protocols["TCP"] == 1
+    assert shell._sniff_protocols["UDP"] == 1
+    assert shell._sniff_talkers["10.0.0.1 -> 10.0.0.2"] == 1
+    output = capsys.readouterr().out
+    assert "TCP" in output
+    assert "UDP" in output
+
+
+def test_shell_sniff_status_and_stats(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import threading
+
+    from netaresenal.capture.packet_parser import Packet
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._sniff_interface = "eth0"
+    shell._sniff_filter = "ip"
+    shell._sniff_started = 0.0
+    shell._record_sniff_packet(
+        Packet(timestamp=1.0, src_ip="10.0.0.1", dst_ip="10.0.0.2", protocol="TCP", length=64)
+    )
+
+    stop = threading.Event()
+    thread = threading.Thread(target=stop.wait, daemon=True)
+    thread.start()
+    shell._sniff_thread = thread
+    try:
+        shell.command_sniff_status([])
+        shell.command_sniff_stats([])
+    finally:
+        stop.set()
+        thread.join()
+
+    output = capsys.readouterr().out
+    assert "live sniffing: running" in output
+    assert "interface: eth0" in output
+    assert "filter:    ip" in output
+    assert "Protocols (1 packets" in output
+    assert "Top talkers" in output
+
+
+def test_shell_sniff_stats_when_idle(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+
+    shell.command_sniff_stats([])
+
+    assert "no packets captured yet" in capsys.readouterr().out
+
+
+def test_shell_sniff_commands_require_running_capture(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+
+    shell.command_sniff_status([])
+    assert "live sniffing: off" in capsys.readouterr().out
+
+    shell.command_sniff_pause([])
+    assert "not running" in capsys.readouterr().out
+
+    shell.command_sniff_resume([])
+    assert "not running" in capsys.readouterr().out
+
+    shell.command_sniff_off([])
+    assert "not running" in capsys.readouterr().out
+
+
+def test_shell_sniff_filter_and_reset(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell._sniff_count = 5
+
+    shell.command_sniff_filter(["tcp", "port", "443"])
+    assert shell._sniff_filter == "tcp port 443"
+    assert "capture filter set" in capsys.readouterr().out
+
+    shell.command_sniff_filter([])
+    assert "usage: sniff filter" in capsys.readouterr().out
+
+    shell.command_sniff_reset([])
+    assert shell._sniff_count == 0
+    assert "counters reset" in capsys.readouterr().out
+
+
+def test_shell_sniff_start_refuses_when_already_running(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import threading
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    stop = threading.Event()
+    thread = threading.Thread(target=stop.wait, daemon=True)
+    thread.start()
+    shell._sniff_thread = thread
+    try:
+        shell.command_sniff_on([])
+    finally:
+        stop.set()
+        thread.join()
+
+    assert "already running" in capsys.readouterr().out
+
+
+def test_shell_sniff_start_reports_permission_problem(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from netaresenal.shell import shell as shell_module
+
+    monkeypatch.setattr(
+        shell_module, "capture_permission_problem", lambda: "need capture permissions"
+    )
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+
+    shell.command_sniff_on([])
+
+    assert "need capture permissions" in capsys.readouterr().out
+    assert shell._sniff_thread is None
+
+
+def test_shell_sniff_starts_and_stops_background_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from netaresenal.capture.packet_parser import Packet
+    from netaresenal.shell import shell as shell_module
+
+    packets: list[object] = [
+        Packet(timestamp=1.0, src_ip="10.0.0.1", dst_ip="10.0.0.2", protocol="TCP", length=10)
+    ]
+    runner = _FakeSniffRunner(packets)
+
+    def fake_read(timeout: float = 1.0) -> object | None:
+        packet = _FakeSniffRunner.read(runner, timeout)
+        if packet is None:
+            shell._sniff_stop.set()
+        return packet
+
+    monkeypatch.setattr(shell_module, "capture_permission_problem", lambda: None)
+    monkeypatch.setattr(shell_module, "create_runner", lambda capture: runner)
+    monkeypatch.setattr(runner, "read", fake_read)
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell.command_sniff_on(["tcp"])
+
+    import time
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and shell._sniff_count == 0:
+        time.sleep(0.01)
+
+    assert shell._sniff_count == 1
+    assert shell._sniff_filter == "tcp"
+    assert runner.started is True
+
+
+def test_shell_sniff_filter_all_disables_bpf(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time
+
+    from netaresenal.capture.packet_parser import Packet
+    from netaresenal.shell import shell as shell_module
+
+    runner = _FakeSniffRunner(
+        [Packet(timestamp=1.0, src_ip="10.0.0.1", dst_ip="10.0.0.2", protocol="TCP")]
+    )
+
+    def fake_read(timeout: float = 1.0) -> object | None:
+        packet = _FakeSniffRunner.read(runner, timeout)
+        if packet is None:
+            shell._sniff_stop.set()
+        return packet
+
+    monkeypatch.setattr(shell_module, "capture_permission_problem", lambda: None)
+    monkeypatch.setattr(shell_module, "create_runner", lambda capture: runner)
+    monkeypatch.setattr(runner, "read", fake_read)
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell.command_sniff_on(["all"])
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and shell._sniff_count == 0:
+        time.sleep(0.01)
+
+    assert shell._sniff_filter == ""
+
+
+def test_shell_sniff_on_uses_configured_bpf(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time
+
+    from netaresenal.capture.packet_parser import Packet
+    from netaresenal.shell import shell as shell_module
+
+    runner = _FakeSniffRunner(
+        [Packet(timestamp=1.0, src_ip="10.0.0.1", dst_ip="10.0.0.2", protocol="TCP")]
+    )
+
+    def fake_read(timeout: float = 1.0) -> object | None:
+        packet = _FakeSniffRunner.read(runner, timeout)
+        if packet is None:
+            shell._sniff_stop.set()
+        return packet
+
+    monkeypatch.setattr(shell_module, "capture_permission_problem", lambda: None)
+    monkeypatch.setattr(shell_module, "create_runner", lambda capture: runner)
+    monkeypatch.setattr(runner, "read", fake_read)
+
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell.ctx.config.capture.bpf_filter = "udp"
+    shell._sniff_filter = None
+    shell.command_sniff_on([])
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and shell._sniff_count == 0:
+        time.sleep(0.01)
+
+    assert shell._sniff_filter == "udp"

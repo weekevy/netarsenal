@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,11 @@ from ..capture.network import (
     switch_driver,
 )
 from ..capture.packet_parser import parse_ek_packet
-from ..capture.tshark_runner import build_tshark_command, capture_permission_problem
+from ..capture.tshark_runner import (
+    build_tshark_command,
+    capture_permission_problem,
+    create_runner,
+)
 from ..config.display import show_configuration
 from ..config.loader import redacted_config_dict, resolve_storage_path
 from ..config.models import (
@@ -117,6 +122,17 @@ class Shell:
         self._process: subprocess.Popen[str] | None = None
         self._pump_thread: threading.Thread | None = None
         self._sniff_process: subprocess.Popen[str] | None = None
+        # Persistent live sniffer controlled from the prompt (`sniff on|off`).
+        self._sniff_thread: threading.Thread | None = None
+        self._sniff_stop = threading.Event()
+        self._sniff_paused = False
+        self._sniff_interface = ""
+        self._sniff_filter: str | None = None
+        self._sniff_started = 0.0
+        self._sniff_count = 0
+        self._sniff_bytes = 0
+        self._sniff_protocols: Counter[str] = Counter()
+        self._sniff_talkers: Counter[str] = Counter()
         self._ticker_stop = threading.Event()
         self._ticker_thread: threading.Thread | None = None
         self._last_seen = ""
@@ -420,6 +436,7 @@ class Shell:
     def _shutdown(self) -> None:
         self._running = False
         self._ticker_stop.set()
+        self._stop_sniffing(quiet=True)
         self._stop_monitor()
         if self._sniff_process is not None:
             self._sniff_process.terminate()
@@ -859,6 +876,184 @@ class Shell:
         self._print(f"[dim]streaming packets for {seconds}s (Ctrl+C to stop early)...[/dim]")
         self._sniff(seconds, self._emit_packet)
         self._print("[dim]capture finished[/dim]")
+
+    # -- persistent live sniffer (bettercap-style) -------------------------
+    def command_sniff_on(self, args: list[str]) -> None:
+        self._start_sniffing(" ".join(args).strip())
+
+    def command_sniff_off(self, args: list[str]) -> None:
+        self._stop_sniffing()
+
+    def command_sniff_pause(self, args: list[str]) -> None:
+        if not self._sniff_running():
+            self._error("live sniffing is not running; start it with `sniff on`")
+            return
+        self._sniff_paused = True
+        self._ok("live display paused; counters keep running")
+
+    def command_sniff_resume(self, args: list[str]) -> None:
+        if not self._sniff_running():
+            self._error("live sniffing is not running; start it with `sniff on`")
+            return
+        self._sniff_paused = False
+        self._ok("live display resumed")
+
+    def command_sniff_status(self, args: list[str]) -> None:
+        if not self._sniff_running():
+            self._print("[dim]live sniffing: off[/dim]")
+            return
+        elapsed = max(time.monotonic() - self._sniff_started, 0.001)
+        state = "paused" if self._sniff_paused else "running"
+        self._print(Text(f"live sniffing: {state}", style="bold"))
+        self._print(Text(f"  interface: {self._sniff_interface}"))
+        self._print(Text(f"  filter:    {self._sniff_filter or 'none'}"))
+        self._print(
+            Text(
+                f"  uptime:    {elapsed:.0f}s  packets: {self._sniff_count}  "
+                f"bytes: {self._sniff_bytes}  rate: "
+                f"{self._sniff_count / elapsed:.1f} pkt/s"
+            )
+        )
+
+    def command_sniff_stats(self, args: list[str]) -> None:
+        if self._sniff_count == 0:
+            self._print("[dim]no packets captured yet[/dim]")
+            return
+        elapsed = max(time.monotonic() - self._sniff_started, 0.001)
+        protocols = Table(
+            title=f"Protocols ({self._sniff_count} packets, {elapsed:.0f}s)",
+            box=None,
+        )
+        protocols.add_column("Protocol")
+        protocols.add_column("Packets", justify="right")
+        protocols.add_column("Share", justify="right")
+        for protocol, count in self._sniff_protocols.most_common(10):
+            protocols.add_row(
+                Text(protocol),
+                Text(str(count)),
+                Text(f"{count / self._sniff_count:.0%}"),
+            )
+        self._print(protocols)
+
+        talkers = Table(title="Top talkers", box=None)
+        talkers.add_column("Flow")
+        talkers.add_column("Packets", justify="right")
+        for flow, count in self._sniff_talkers.most_common(10):
+            talkers.add_row(Text(flow), Text(str(count)))
+        self._print(talkers)
+
+    def command_sniff_reset(self, args: list[str]) -> None:
+        self._reset_sniff_counters()
+        self._ok("live sniff counters reset")
+
+    def command_sniff_filter(self, args: list[str]) -> None:
+        expression = " ".join(args).strip()
+        if not expression:
+            self._print("usage: sniff filter <bpf expression>")
+            return
+        if self._sniff_running():
+            self._stop_sniffing(quiet=True)
+            self._start_sniffing(expression)
+            return
+        self._sniff_filter = expression
+        self._ok(f"capture filter set to {expression}; `sniff on` starts it")
+
+    def _sniff_running(self) -> bool:
+        thread = self._sniff_thread
+        return thread is not None and thread.is_alive()
+
+    def _reset_sniff_counters(self) -> None:
+        with self._lock:
+            self._sniff_count = 0
+            self._sniff_bytes = 0
+            self._sniff_protocols.clear()
+            self._sniff_talkers.clear()
+            self._sniff_started = time.monotonic()
+
+    def _start_sniffing(self, expression: str = "") -> None:
+        """Start the background sniffer that feeds the prompt in real time."""
+
+        if self._sniff_running():
+            self._error("live sniffing is already running; use `sniff off` first")
+            return
+        interface = self.ctx.config.capture.interface
+        requested = expression.strip() or self._sniff_filter
+        if requested is None:
+            bpf = self.ctx.config.capture.bpf_filter
+        elif requested.strip().lower() in {"all", "any", "none", "*"}:
+            bpf = ""
+        else:
+            bpf = requested.strip()
+        problem = capture_permission_problem()
+        if problem is not None:
+            self._error(problem)
+            return
+        self._sniff_interface = interface
+        self._sniff_filter = bpf
+        self._sniff_paused = False
+        self._sniff_stop.clear()
+        self._reset_sniff_counters()
+        self._sniff_thread = threading.Thread(
+            target=self._sniff_worker,
+            args=(interface, bpf),
+            name="netaresenal-live-sniff",
+            daemon=True,
+        )
+        self._sniff_thread.start()
+        self._ok(
+            f"live sniffing on {interface} (filter: {bpf or 'none'}); "
+            "`sniff off` stops, `sniff stats` shows counters"
+        )
+
+    def _stop_sniffing(self, *, quiet: bool = False) -> None:
+        thread = self._sniff_thread
+        if thread is None or not thread.is_alive():
+            self._sniff_thread = None
+            if not quiet:
+                self._print("[dim]live sniffing is not running[/dim]")
+            return
+        self._sniff_stop.set()
+        thread.join(timeout=5.0)
+        if thread.is_alive():
+            self._error("live capture did not stop within 5s")
+            return
+        self._sniff_thread = None
+        if not quiet:
+            self._ok("live sniffing stopped")
+
+    def _sniff_worker(self, interface: str, bpf: str) -> None:
+        runner = None
+        try:
+            capture = self.ctx.config.capture.model_copy(
+                update={"interface": interface, "bpf_filter": bpf}
+            )
+            runner = create_runner(capture)
+            runner.start()
+            while not self._sniff_stop.is_set():
+                packet = runner.read(timeout=0.5)
+                if packet is None:
+                    continue
+                self._record_sniff_packet(packet)
+                if not self._sniff_paused:
+                    self._emit_packet(packet)
+        except Exception as exc:  # keep the shell alive if the backend dies
+            if not self._sniff_stop.is_set():
+                self._error(f"live sniff stopped: {exc}")
+        finally:
+            if runner is not None:
+                with contextlib.suppress(Exception):
+                    runner.stop()
+            self._sniff_thread = None
+
+    def _record_sniff_packet(self, packet: Any) -> None:
+        protocol = str(packet.protocol or "?")
+        source = str(packet.src_ip or packet.src_mac or "-")
+        destination = str(packet.dst_ip or packet.dst_mac or "-")
+        with self._lock:
+            self._sniff_count += 1
+            self._sniff_bytes += int(packet.length or 0)
+            self._sniff_protocols[protocol] += 1
+            self._sniff_talkers[f"{source} -> {destination}"] += 1
 
     @staticmethod
     def _parse_seconds(args: list[str], *, default: int) -> int:
