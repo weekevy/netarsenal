@@ -343,8 +343,8 @@ def run_monitor(
     if is_first_run(env_path):
         raise ConfigError(
             "no usable LLM configuration found. Run `netaresenal setup` "
-            "(or `make setup`) in an interactive terminal on the host, then "
-            "start the monitor again. The container does not run interactive setup."
+            "(or `make setup`) in an interactive terminal, then start the "
+            "monitor again."
         )
 
     config, rules = load_all(config_path, env_path)

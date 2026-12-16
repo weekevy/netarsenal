@@ -736,8 +736,8 @@ def doctor(
         else:
             console.print(
                 "\n[success]Host capture is ready.[/success] "
-                "Monitor mode is host-only; start the analyzer with "
-                "[bold]docker compose up -d[/bold]."
+                "Start the monitor with [bold]make run-headless[/bold] "
+                "or [bold]netaresenal run[/bold]."
             )
 
     if missing_required:

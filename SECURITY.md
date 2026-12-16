@@ -47,7 +47,7 @@ blocking, inline prevention, or tamper-evident audit logging.
 5. **Review LLM output.** The model is advisory. Verify evidence and
    recommended actions before blocking or isolating a host.
 6. **Keep dependencies patched.** Run `pip install -U` in a controlled window
-   and rebuild the container image regularly.
+   and re-run `./install.sh` after pulling changes.
 7. **Protect the data directory.** SQLite and JSONL contain IP addresses, DNS
    names, and detection features. Apply filesystem permissions and retention
    policies appropriate to your environment.
@@ -61,14 +61,14 @@ The LLM prompt delimits event data and instructs the model to treat it as
 untrusted. This reduces but does not eliminate prompt-injection risk. Never let
 LLM output directly drive destructive automation.
 
-## Container notes
+## Privilege notes
 
-The provided image runs as root inside the container because live capture
-requires capabilities. The compose file grants only `NET_RAW` and `NET_ADMIN`
-and uses host networking so the container can see host interfaces. Only
-`config/` and `data/` are bind-mounted, and `.env` is loaded from the host with
-`env_file`; ensure the host directory permissions are appropriate.
+netaresenal runs natively on the host. Prefer giving `dumpcap` the
+`cap_net_raw`/`cap_net_admin` capabilities (or the `wireshark` group) over
+running the whole agent as root. `scripts/install_host_tools.sh` sets this up
+and `netaresenal doctor` verifies it. The optional systemd unit grants only
+`CAP_NET_RAW`/`CAP_NET_ADMIN` to the analyzer process.
 
-The interactive shell, guided setup, monitor mode, driver rebinding, and
-desktop notifications are intentionally host-only. They run with host
-kernel/wireless access and should not be granted to the container.
+Monitor mode, driver rebinding, the Evil Twin module, and desktop notifications
+need host kernel/wireless access and should be run by an operator who is
+authorized to do so.

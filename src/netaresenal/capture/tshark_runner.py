@@ -93,8 +93,7 @@ def capture_permission_problem() -> str | None:
         f"{dumpcap} is not executable by {user}, so tshark cannot capture packets. "
         "Run `sudo ./scripts/install_host_tools.sh` "
         "(or the `install_tshark.sh` wrapper; adds a capture ACL for your user), "
-        "or add yourself to the wireshark group and log out/in, "
-        "or use the Docker deployment with NET_RAW and NET_ADMIN."
+        "or add yourself to the wireshark group and log out/in."
     )
 
 

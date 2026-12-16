@@ -4,8 +4,7 @@ BIN := $(VENV)/bin
 VENV_STAMP := $(VENV)/.installed
 
 .DEFAULT_GOAL := help
-.PHONY: help venv install dev test cov lint format typecheck setup config run run-headless replay validate interfaces providers doctor install-tools fix-capture \
-        docker-build docker-up docker-down docker-logs docker-tools clean
+.PHONY: help venv install dev test cov lint format typecheck setup config run run-headless replay validate interfaces providers doctor install-tools fix-capture install-service uninstall-service clean
 
 help: ## Show this help.
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -19,7 +18,8 @@ $(VENV_STAMP): pyproject.toml requirements.txt
 	$(BIN)/python -m pip install -e ".[dev]"
 	touch $(VENV_STAMP)
 
-install: venv ## Alias for venv.
+install: ## Install host tools, create the venv, and install netaresenal.
+	./install.sh
 
 dev: venv ## Alias for venv.
 
@@ -71,20 +71,21 @@ install-tools: ## Install host capture/wireless tools and fix permissions (sudo)
 fix-capture: ## Alias for install-tools (compatibility).
 	$(MAKE) install-tools
 
-docker-build: ## Build the analyzer image.
-	docker compose build
+install-service: venv ## Install and start the headless systemd unit (sudo).
+	@mkdir -p $(CURDIR)/data
+	@sudo sed \
+		-e 's|@USER@|$(shell id -un)|g' \
+		-e 's|@WORKDIR@|$(CURDIR)|g' \
+		scripts/netaresenal.service | sudo tee /etc/systemd/system/netaresenal.service >/dev/null
+	@sudo systemctl daemon-reload
+	@sudo systemctl enable --now netaresenal.service
+	@echo "netaresenal.service installed. Logs: journalctl -u netaresenal -f"
 
-docker-up: ## Start the headless analyzer (run `make setup` first).
-	docker compose up -d --build
-
-docker-down: ## Stop the analyzer and optional services.
-	docker compose down
-
-docker-logs: ## Follow analyzer logs.
-	docker compose logs -f netaresenal
-
-docker-tools: ## Run an offline job in the no-network tools container.
-	docker compose --profile tools run --rm tools validate --offline
+uninstall-service: ## Stop and remove the systemd unit (sudo).
+	@sudo systemctl disable --now netaresenal.service 2>/dev/null || true
+	@sudo rm -f /etc/systemd/system/netaresenal.service
+	@sudo systemctl daemon-reload
+	@echo "netaresenal.service removed."
 
 clean: ## Remove caches and generated runtime data.
 	rm -rf .pytest_cache .ruff_cache .mypy_cache build dist *.egg-info

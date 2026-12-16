@@ -18,9 +18,9 @@ alerts to Telegram, Discord, or the desktop.
 
 - [Overview](#overview)
 - [Architecture](#architecture)
-- [Docker vs host: what runs where](#docker-vs-host-what-runs-where)
-- [Quickstart: Docker](#quickstart-docker)
-- [Quickstart: native Python](#quickstart-native-python)
+- [Host requirements at a glance](#host-requirements-at-a-glance)
+- [Quickstart](#quickstart)
+- [Running as a service (systemd)](#running-as-a-service-systemd)
 - [Interactive shell](#interactive-shell)
 - [Evil Twin (authorized testing only)](#evil-twin-authorized-testing-only)
 - [CLI reference](#cli-reference)
@@ -51,7 +51,7 @@ alerts to Telegram, Discord, or the desktop.
 | Control shell | Single `prompt_toolkit` REPL with completion and history; bettercap-style commands |
 | Active Wi-Fi test | Authorized Evil Twin orchestration with a dual-adapter requirement, captive portal, and optional PMKID capture |
 | Setup | Guided `setup` command inside the same shell; no separate wizard or menu |
-| Packaging | Docker/compose and a standard `pyproject.toml` venv path |
+| Packaging | Standard `pyproject.toml` venv, `install.sh`, and an optional systemd unit |
 | Tests | `pytest` with mocked HTTP transports and fixture packets |
 
 The detectors are deterministic and run first. The LLM is an **enrichment**
@@ -114,142 +114,61 @@ and do not interrupt capture.
 
 ---
 
-## Docker vs host: what runs where
+## Host requirements at a glance
 
-netaresenal is split so container-friendly work stays in Docker and anything
-that touches the host kernel or wireless adapter stays native.
+netaresenal runs natively on the host; there is no container path. Capture
+needs `CAP_NET_RAW`/`CAP_NET_ADMIN` (or membership in the `wireshark` group),
+the interactive shell needs a real TTY, and monitor mode / the Evil Twin module
+need the host kernel, the wireless stack, and `sudo`.
 
-| Piece | Where | Why |
-|---|---|---|
-| Headless analyzer (`netaresenal run`) | **Docker** | Pure userspace pipeline: capture -> detect -> LLM -> SQLite/JSONL -> alerts. Uses host networking plus `NET_RAW`/`NET_ADMIN`. |
-| Ollama | **Docker** (optional profile) | Isolated model server and model volume. |
-| Offline validate/replay/provider checks | **Docker** (`tools` profile, no network) | Reproducible CI-like runs without touching live traffic. |
-| Interactive shell | **Host** | Needs a real TTY, the host interface list, and can start/stop monitor-mode helpers. |
-| Guided `setup` command | **Host** | Writes `.env` and `config/config.yaml` in the checkout and needs a TTY. |
-| Monitor mode, channel control, driver rebind | **Host** | Needs the host kernel, wireless stack, `iw`/`airmon-ng`, and `sudo`. |
-| Desktop notifications | **Host** | Needs the desktop session's D-Bus/`notify-send`. |
-| USB Wi-Fi passthrough | **Host** | Fragile in containers; keep the adapter on the host. |
-| Evil Twin (`netaresenal evil-twin`) | **Host** | Needs two adapters, AP monitor control, `hostapd`-family tools, DHCP, and firewall rules. |
+| Piece | Needs |
+|---|---|
+| Headless analyzer (`netaresenal run`) | `tshark`/`dumpcap`, capture privileges |
+| Interactive shell | a TTY and the project virtualenv |
+| Guided `setup` | a TTY; writes `.env` and `config/config.yaml` |
+| Monitor mode, channel control, driver rebind | `iw`/`airmon-ng` and root |
+| Evil Twin (`netaresenal evil-twin`) | two adapters, `hostapd`, `dnsmasq`, `aireplay-ng`, `iptables`, root |
+| Desktop notifications | `notify-send` and a desktop session |
+| Local LLM (optional) | Ollama on `localhost:11434` |
 
-Rule of thumb: **capture and analysis can be containerized; adapter and
-terminal control cannot.**
+Rule of thumb: **capture and analysis are userspace; adapter, driver, and
+firewall control need root on the host.**
 
 ---
 
-## Quickstart: Docker
+## Quickstart
+
+Use the native path: it is the only path for the interactive shell, monitor
+mode, desktop notifications, and the Evil Twin module.
 
 ### Requirements
 
-- Linux host. Docker Desktop on macOS/Windows cannot expose host interfaces
-  through `network_mode: host`.
-- Docker Engine with Compose v2.24+ (for `env_file.required: false`).
-- Host tools installed by `scripts/install_host_tools.sh` (step 1).
+- Python 3.11+
+- Linux; live capture needs packet-capture privileges
+- Host tools: `tshark`/`dumpcap`, `tcpdump`, `iw`, `aircrack-ng` (Wi-Fi),
+  `libnotify` (desktop alerts)
 
-### 1. Prepare the host (once)
-
-The container captures on host interfaces but does not configure them. Install
-the host tools and create the config on the host:
+### Install
 
 ```bash
 git clone <your-fork-url> netaresenal
 cd netaresenal
 
-# tshark/dumpcap/tcpdump + iw/aircrack-ng + capture permissions
-sudo ./scripts/install_host_tools.sh
+# host tools + venv + netaresenal, then a doctor report
+./install.sh
 
-# writes .env (0600) and config/config.yaml; needs an interactive terminal
-make setup
-
-# verify host capture + config
-make doctor
+# optional: also install test/lint/typecheck tooling
+./install.sh --dev
 ```
 
-`make doctor` reports missing tools, capture permissions, and the install
-command. `./scripts/install_host_tools.sh --check` reports without changing
-anything.
+`./install.sh` installs the distro packages (`tshark`, `dumpcap`, `tcpdump`,
+`iw`, `aircrack-ng`, `libnotify`), sets capture capabilities and an ACL for
+your user, creates `.venv`, and installs netaresenal in editable mode. Run it
+as your normal user; it calls `sudo` only for the host-tool step. Use
+`--check` to report without changing anything, or `--no-tools` if the host
+packages are already installed.
 
-If you prefer to configure by hand:
-
-```bash
-cp .env.example .env && chmod 600 .env
-$EDITOR .env
-$EDITOR config/config.yaml
-```
-
-For Wi-Fi monitoring, put the adapter into monitor mode on the host before
-starting the container:
-
-```bash
-sudo netaresenal monitor-mode wlan0
-netaresenal monitor-mode wlan0 --status
-```
-
-Monitor mode is deliberately host-only: it needs the host kernel and adapter
-driver, and driver rebinding inside a container can hang the machine.
-
-### 2. Start the analyzer
-
-```bash
-docker compose up -d --build
-docker compose logs -f netaresenal
-```
-
-Compose runs `netaresenal run` in the `netaresenal` service with:
-
-- `network_mode: host` so tshark sees the real interfaces;
-- `NET_RAW` / `NET_ADMIN` so capture works without host capabilities;
-- `./config` and `./data` mounted, so settings and the SQLite/JSONL history
-  survive container re-creation;
-- `.env` loaded when present.
-
-The container does **not** run the interactive shell. If `.env` is
-missing it exits with instructions instead of waiting for input.
-
-### 3. Optional local LLM with Ollama
-
-```bash
-docker compose --profile ollama up -d ollama
-docker compose exec ollama ollama pull mistral
-```
-
-Choose `Ollama` in `make setup` (default base URL `http://localhost:11434`).
-With host networking the analyzer reaches Ollama on localhost.
-
-### 4. Offline checks in Docker
-
-```bash
-# no network, no packet capabilities
-docker compose --profile tools run --rm tools validate --offline
-docker compose --profile tools run --rm tools config --show
-docker compose --profile tools run --rm tools replay tests/fixtures/sample_packets.json --mock-llm
-```
-
-The replay command should report **61 packets**, **1 window**, and four events
-(`port_scan`, `dns_tunnel`, `arp_spoof`, `traffic_spike`) in mock mode. It does
-not require `.env`, network access, or a running LLM.
-
-### 5. Stop
-
-```bash
-docker compose down
-```
-
----
-
-## Quickstart: native Python
-
-Use the native path for the interactive shell, monitor mode, desktop
-notifications, and troubleshooting. It is also the simplest path if you do not
-want Docker at all.
-
-### Requirements
-
-- Python 3.11+
-- Linux/macOS; live capture needs packet-capture privileges
-- Host tools: `tshark`/`dumpcap`, `tcpdump`, `iw`, `aircrack-ng` (Wi-Fi),
-  `libnotify` (desktop alerts)
-
-### Install
+If you prefer to do it by hand:
 
 ```bash
 python3 -m venv .venv
@@ -273,7 +192,7 @@ make doctor         # host tool/permission check
 
 `netaresenal setup` opens the interactive shell and starts the guided setup.
 `netaresenal run` never prompts: if the provider configuration is missing it
-fails with instructions, which keeps containers, CI, and systemd non-blocking.
+fails with instructions, which keeps scripts, CI, and systemd non-blocking.
 
 ### Capture privileges
 
@@ -286,6 +205,25 @@ sudo setcap cap_net_raw,cap_net_admin=eip "$(command -v dumpcap)"
 ```
 
 Do not run the whole agent as root unless your environment requires it.
+
+---
+
+## Running as a service (systemd)
+
+For an always-on monitor, install the bundled unit. It runs
+`netaresenal run` as your user from the checkout, restarts on failure, and
+grants only `CAP_NET_RAW`/`CAP_NET_ADMIN`.
+
+```bash
+make install-service      # writes /etc/systemd/system/netaresenal.service
+systemctl status netaresenal
+journalctl -u netaresenal -f
+make uninstall-service    # stop and remove the unit
+```
+
+Configure `.env` and `config/config.yaml` first (`netaresenal setup`), because
+`netaresenal run` never prompts. The unit writes SQLite/JSONL under `data/` in
+the checkout.
 
 ---
 
@@ -327,7 +265,7 @@ main menu. Commands can still be run one-shot from the main menu, for example
 | Module | Commands inside |
 |---|---|
 | `wifi` | `status`, `setup [interface [<name>] \| driver [preferred\|fallback\|<name>] \| monitor on\|off]`, `install`, `scan [s]`, `list`, `target <bssid\|ssid\|n>`, `kick [n]`, `handshake [s]`, `wpscrack [wordlist]`, `pcap [s]`, `channel <n>`, `restore` |
-| `sniff` (`sniffing`, `capture`) | `packets`, `traffic`, `interfaces`, `replay <file>` |
+| `sniff` (`sniffing`, `capture`) | `on [filter]`, `off`, `status`, `stats`, `pause`, `resume`, `filter <bpf>`, `reset`, `packets [s]`, `traffic [s]`, `interfaces`, `replay <file>` |
 | `monitor` | `run`, `start`, `stop`, `restart`, `status`, `events`, `ticker on\|off` |
 | `config` | `set`, `get`, `show`, `save`, `reload`, `setup` |
 | `detectors` | `list`, `on <name>`, `off <name>` |
@@ -346,6 +284,31 @@ just the prompt; it does not reprint the module listing or help text.
 Ctrl+C never closes the shell: at the prompt it prints a reminder to type
 `exit` to leave the current module or `quit` to close the shell. Set
 `NO_COLOR=1` to disable colors.
+
+### Live packet sniffing
+
+The `sniff` module can stream packets continuously in the background while you
+keep typing commands, similar to bettercap. Counters keep running even while
+the display is paused.
+
+```text
+netaresenal > sniff
+netaresenal/sniff > on                      # stream on capture.interface
+netaresenal/sniff > on tcp port 443         # start with a BPF filter
+netaresenal/sniff > on all                  # no filter (every frame tshark sees)
+netaresenal/sniff > status                  # interface, uptime, rate, counters
+netaresenal/sniff > stats                   # protocol mix and top talkers
+netaresenal/sniff > pause                   # stop printing; keep counting
+netaresenal/sniff > resume
+netaresenal/sniff > filter host 10.0.0.5    # change the filter (restarts capture)
+netaresenal/sniff > filter all              # clear the filter
+netaresenal/sniff > reset                   # zero counters without stopping
+netaresenal/sniff > off                     # stop the background capture
+```
+
+The interface comes from `capture.interface` (change it with
+`set capture.interface wlan1`). `packets [seconds]` and `traffic [seconds]`
+remain one-shot samples.
 
 ### Wi-Fi toolkit
 
@@ -406,7 +369,7 @@ names, alert channels, and common setting keys. `save` writes `config.yaml` and
 `.env`; nothing is persisted until you run it.
 
 The Capture view (`interfaces`) lists only physical interfaces: the laptop
-Ethernet/Wi-Fi adapters plus USB-backed adapters. Loopback, Docker bridges,
+Ethernet/Wi-Fi adapters plus USB-backed adapters. Loopback, bridge interfaces,
 veth pairs, and VPN tunnels are hidden. USB adapters are detected through sysfs
 and show their vendor/product names, for example `wlx... · USB: Realtek
 802.11n NIC`. The same information is available from `netaresenal interfaces`
@@ -452,8 +415,7 @@ picked stays the default instead of the built-in radio being auto-selected.
 in parallel and shows missing keys or unreachable endpoints inline.
 
 The shell runs on the host only: it needs a real TTY and the host interface
-list. In scripts, systemd, or CI use `netaresenal run` (native or in Docker)
-instead.
+list. In scripts, systemd, or CI use `netaresenal run` instead.
 
 ## Evil Twin (authorized testing only)
 
@@ -590,13 +552,13 @@ stall packet capture. Queue-full drops are counted and logged.
 | `netaresenal shell` | Interactive shell: configuration, monitor control, events, Wi-Fi tools, and validation. |
 | `netaresenal tui` | Hidden compatibility alias for `netaresenal shell`. |
 | `netaresenal config` | Open the shell, or use `--show`/`--json` to print the redacted config and `--theme NAME` to save a theme. |
-| `netaresenal run` | Headless capture/detect/analyze/alert loop (Docker, systemd, scripts). |
+| `netaresenal run` | Headless capture/detect/analyze/alert loop (systemd, scripts). |
 | `netaresenal validate` | Validate config, rules, tshark/Scapy, capture permissions, interface, storage, channels, LLM. `--offline` skips the provider call. |
 | `netaresenal doctor` | Check host tools (`tshark`, `dumpcap`, `iw`, `airmon-ng`, `notify-send`) and capture permissions. `--json` for scripts. |
 | `netaresenal test-alert` | Send a synthetic alert through every configured channel. `--severity` selects the test severity. |
 | `netaresenal replay <file>` | Run detectors against a pcap/pcapng/JSON/JSONL file. `--mock-llm`, `--no-llm`, `--json`. |
 | `netaresenal dashboard` | Live `rich` view of recent alerts from SQLite. `--db`, `--refresh`. |
-| `netaresenal interfaces` | List physical and USB-backed interfaces with addresses and adapter names. `--all` includes loopback/Docker/virtual interfaces. |
+| `netaresenal interfaces` | List physical and USB-backed interfaces with addresses and adapter names. `--all` includes loopback/bridge/virtual interfaces. |
 | `netaresenal monitor-mode <iface>` | Enter monitor mode on a wireless interface (`--off` to revert, `--status` to report). Rebinds RTL8188EUS adapters to the `8188eu` driver first. Needs root. |
 | `netaresenal evil-twin` | Evil Twin orchestration from a monitor adapter plus a second AP adapter. `--dry-run` (offline), `--probe`, `--strategy`, `--no-xterm`, `--json`. |
 | `netaresenal providers` | List every LLM provider. `--check` tests all configured API keys and endpoints; `--json`, `--strict`. |
@@ -677,11 +639,11 @@ netaresenal config --show --json       # machine-readable JSON
 netaresenal config --theme cyber       # set and save a theme
 ```
 
-Inside Docker, only the non-interactive form makes sense:
+If the venv is not activated, use the path-qualified binary:
 
 ```bash
-docker compose --profile tools run --rm tools config --show
-docker compose --profile tools run --rm tools config --show --json
+.venv/bin/netaresenal config --show
+.venv/bin/netaresenal config --show --json
 ```
 
 ---
@@ -697,7 +659,7 @@ Configuration is split deliberately:
 Environment variables take precedence over `.env` values. `config.yaml` is
 validated with Pydantic; unknown keys are rejected to catch typos.
 
-Path overrides are available for packaged or container deployments:
+Path overrides are available for packaged deployments:
 
 | Variable | Meaning |
 |---|---|
@@ -1083,26 +1045,21 @@ netaresenal validate --offline   # capture should now be PASS
 ```
 
 **Monitor mode or Wi-Fi scanning fails**
-Those are host-only operations. Install `iw`/`aircrack-ng` with
-`make install-tools`, then run `sudo netaresenal monitor-mode wlan0` on the
-host. The container cannot rebind host drivers.
-
-In Docker, compose already adds `NET_RAW`/`NET_ADMIN`, so live capture works
-without host changes once the host tools and `.env` exist.
+Those are separate host steps. Install `iw`/`aircrack-ng` with
+`make install-tools`, then run `sudo netaresenal monitor-mode wlan0`.
 
 **No packets on the chosen interface**  
-Check `ip addr` and `ip route`. In Docker, `network_mode: host` only exposes
-host interfaces on Linux. Use `tshark -D` to list interfaces.
+Check `ip addr` and `ip route`. Use `tshark -D` to list interfaces.
 
-**Container exits with "no usable LLM configuration"**
-The container does not run interactive setup. On the host run
-`make setup` (or edit `.env` + `config/config.yaml` directly), then
-`docker compose up -d`. `make doctor` verifies the host side.
+**`netaresenal run` exits with "no usable LLM configuration"**
+`run` never prompts. Run `netaresenal setup` in a real terminal (or edit `.env`
++ `config/config.yaml` directly), then start it again. `make doctor` verifies
+the host side.
 
 **Ollama connection refused**  
 Start `ollama serve`, pull the model (`ollama pull mistral`), and verify
-`curl http://localhost:11434/api/tags`. In Docker, use the `ollama` profile and
-keep the default base URL.
+`curl http://localhost:11434/api/tags`. Keep the default base URL for a local
+Ollama install.
 
 **LLM analysis falls back to heuristic**  
 Check `netaresenal validate` (without `--offline`). Provider errors are logged
@@ -1146,9 +1103,10 @@ override config thresholds, so check both files.
   never logged.
 - LLM prompts contain event metadata, not raw packet payloads. Choose Ollama for
   sensitive networks so data stays local.
-- The Docker image runs as root inside the container because packet capture
-  requires capabilities; the container is limited to `NET_RAW`/`NET_ADMIN` and
-  host networking. Review `docker-compose.yml` before deploying.
+- netaresenal runs natively with only the capture capabilities it needs.
+  Prefer `dumpcap` `cap_net_raw`/`cap_net_admin` (or the `wireshark` group) over
+  running the agent as root; the bundled systemd unit grants only those two
+  capabilities.
 - Prompt-injection defenses are best-effort. Treat LLM output as advisory and
   verify recommended actions before blocking or isolating hosts.
 
@@ -1165,11 +1123,9 @@ Read [SECURITY.md](SECURITY.md) for reporting and hardening guidance.
 ├── SECURITY.md
 ├── .env.example
 ├── .gitignore
-├── .dockerignore
 ├── pyproject.toml
 ├── requirements.txt
-├── docker-compose.yml
-├── Dockerfile
+├── install.sh
 ├── Makefile
 ├── config/
 │   ├── config.yaml
@@ -1207,9 +1163,9 @@ Read [SECURITY.md](SECURITY.md) for reporting and hardening guidance.
 │   ├── test_theme.py
 │   └── test_traffic.py
 └── scripts/
-    ├── entrypoint.sh
     ├── install_host_tools.sh
-    └── install_tshark.sh   # compatibility wrapper
+    ├── install_tshark.sh   # compatibility wrapper
+    └── netaresenal.service # systemd unit template
 ```
 
 ---

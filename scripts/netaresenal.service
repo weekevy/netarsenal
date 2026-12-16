@@ -1,0 +1,25 @@
+[Unit]
+Description=netaresenal network security monitor
+Documentation=https://github.com/netaresenal/netaresenal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# `make install-service` substitutes @USER@ and @WORKDIR@.
+User=@USER@
+WorkingDirectory=@WORKDIR@
+ExecStart=@WORKDIR@/.venv/bin/netaresenal run
+Restart=on-failure
+RestartSec=5
+
+# Live capture without running the whole process as root. dumpcap also carries
+# cap_net_raw/cap_net_admin from scripts/install_host_tools.sh.
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+
+# Keep the analyzer's state in the checkout.
+ReadWritePaths=@WORKDIR@/data
+
+[Install]
+WantedBy=multi-user.target

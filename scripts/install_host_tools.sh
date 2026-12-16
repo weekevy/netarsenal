@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Install and check the host tools netaresenal needs for native capture.
+# Install and check the host tools netaresenal needs for capture.
 #
-# Docker runs the headless analyzer, but packet capture, monitor mode, channel
-# control, and desktop notifications depend on host packages. Run this once on
-# the machine that owns the network adapter:
+# Packet capture, monitor mode, channel control, and desktop notifications
+# depend on host packages. Run this once on the machine that owns the network
+# adapter, normally through the top-level installer (`./install.sh`):
 #
 #   sudo ./scripts/install_host_tools.sh            # install + fix permissions
 #   ./scripts/install_host_tools.sh --check         # report only, no sudo
@@ -198,4 +198,6 @@ echo "  netaresenal validate --offline"
 echo
 echo "Monitor mode is host-only:"
 echo "  sudo netaresenal monitor-mode <wifi-interface>"
-echo "Then start the Docker analyzer with: docker compose up -d"
+echo "Then start the analyzer:"
+echo "  netaresenal run          # foreground"
+echo "  make install-service     # headless under systemd"
