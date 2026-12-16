@@ -139,6 +139,7 @@ class Directory:
     commands: tuple[ModuleCommand, ...]
     aliases: tuple[str, ...] = ()
     warning: str = ""
+    interactive: bool = False
 
     def command(self, name: str) -> ModuleCommand | None:
         lookup = name.strip().lower()
@@ -149,6 +150,51 @@ class Directory:
 
 
 DIRECTORY_TABLE: tuple[Directory, ...] = (
+    Directory(
+        "agent",
+        "Ask the defensive agent about stored events and incidents.",
+        (
+            ModuleCommand(
+                "ask",
+                "Ask one question and return to the prompt.",
+                "agent_ask",
+                usage="ask <question>",
+                group="Conversation",
+            ),
+            ModuleCommand(
+                "incidents",
+                "List correlated incidents from stored telemetry.",
+                "agent_incidents",
+                usage="incidents [minutes]",
+                group="Evidence",
+            ),
+            ModuleCommand(
+                "report",
+                "Draft a deterministic incident report.",
+                "agent_report",
+                usage="report [minutes]",
+                group="Evidence",
+            ),
+            ModuleCommand(
+                "status",
+                "Show profile, model, budget, and storage.",
+                "agent_status",
+                group="Session",
+            ),
+            ModuleCommand(
+                "tools",
+                "List the read-only tools this profile can use.",
+                "agent_tools",
+                group="Session",
+            ),
+        ),
+        warning=(
+            "Read-only: the defensive agent can query stored events and draft "
+            "reports, but cannot block, scan, or capture. Type a question "
+            "directly to chat."
+        ),
+        interactive=True,
+    ),
     Directory(
         "wifi",
         "Monitor mode, access-point scans, deauth, handshakes, and pcaps.",

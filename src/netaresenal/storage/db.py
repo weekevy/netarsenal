@@ -139,6 +139,16 @@ CREATE INDEX IF NOT EXISTS idx_agent_executions_proposal ON agent_executions (pr
 """
 
 
+def _event_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    raw = item.get("raw_features")
+    try:
+        item["raw_features"] = json.loads(raw) if raw is not None else {}
+    except (TypeError, json.JSONDecodeError):
+        item["raw_features"] = {}
+    return item
+
+
 class Database:
     """Small, thread-safe SQLite wrapper used by the monitor and dashboard."""
 
@@ -348,15 +358,46 @@ class Database:
         params.append(max(1, min(limit, 500)))
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
-        result: list[dict[str, Any]] = []
-        for row in rows:
-            item = dict(row)
-            try:
-                item["raw_features"] = json.loads(item["raw_features"])
-            except (TypeError, json.JSONDecodeError):
-                item["raw_features"] = {}
-            result.append(item)
-        return result
+        return [_event_row(row) for row in rows]
+
+    def search_events(
+        self,
+        *,
+        src_ip: str | None = None,
+        dst_ip: str | None = None,
+        detector: str | None = None,
+        since: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return events matching optional filters, newest first.
+
+        Filters are exact matches, which is enough for the read-only agent:
+        it can narrow by host, detector, and time without exposing raw SQL.
+        """
+
+        query = """
+            SELECT id, timestamp, detector, src_ip, dst_ip, severity_hint, raw_features
+            FROM events
+            WHERE 1=1
+        """
+        params: list[Any] = []
+        if src_ip:
+            query += " AND src_ip = ?"
+            params.append(src_ip)
+        if dst_ip:
+            query += " AND dst_ip = ?"
+            params.append(dst_ip)
+        if detector:
+            query += " AND detector = ?"
+            params.append(detector)
+        if since:
+            query += " AND timestamp >= ?"
+            params.append(since)
+        query += " ORDER BY timestamp DESC LIMIT ?"
+        params.append(max(1, min(limit, 500)))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [_event_row(row) for row in rows]
 
     def recent_alerts(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:

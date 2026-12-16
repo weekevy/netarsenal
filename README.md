@@ -264,6 +264,7 @@ main menu. Commands can still be run one-shot from the main menu, for example
 
 | Module | Commands inside |
 |---|---|
+| `agent` | `ask <question>`, `incidents [minutes]`, `report [minutes]`, `status`, `tools` (type a question directly to chat) |
 | `wifi` | `status`, `setup [interface [<name>] \| driver [preferred\|fallback\|<name>] \| monitor on\|off]`, `install`, `scan [s]`, `list`, `target <bssid\|ssid\|n>`, `kick [n]`, `handshake [s]`, `wpscrack [wordlist]`, `pcap [s]`, `channel <n>`, `restore` |
 | `sniff` (`sniffing`, `capture`) | `on [filter]`, `off`, `status`, `stats`, `pause`, `resume`, `filter <bpf>`, `reset`, `packets [s]`, `traffic [s]`, `interfaces`, `replay <file>` |
 | `monitor` | `run`, `start`, `stop`, `restart`, `status`, `events`, `ticker on\|off` |
@@ -309,6 +310,38 @@ netaresenal/sniff > off                     # stop the background capture
 The interface comes from `capture.interface` (change it with
 `set capture.interface wlan1`). `packets [seconds]` and `traffic [seconds]`
 remain one-shot samples.
+
+### Defensive agent (read-only)
+
+The `agent` module answers questions about telemetry the monitor has already
+stored: events, correlated incidents, flow summaries, and draft reports. It is
+read-only by design. It cannot block traffic, run scans, capture packets, or
+execute shell commands, and the policy engine rejects any tool outside the
+read-only profile.
+
+```text
+netaresenal > agent
+netaresenal/agent > what happened on 10.0.0.66 in the last hour?
+netaresenal/agent > incidents 1440
+netaresenal/agent > report 1440
+netaresenal/agent > status
+```
+
+Type free text inside the module to chat; unknown words are sent to the agent
+instead of producing a command error. The same operations are available
+headlessly:
+
+```bash
+netaresenal agent "summarize the last hour"
+netaresenal agent --incidents --minutes 1440
+netaresenal agent --report --minutes 1440 --json
+```
+
+The agent reasons over SQLite, so start the monitor (`monitor run`) first. If no
+LLM provider is configured or the provider is unreachable, it falls back to a
+deterministic local evidence summary and says so. Every proposal, tool call, and
+answer is written to the hash-chained audit log at `agent.audit_path`
+(`data/agent_audit.jsonl` by default).
 
 ### Wi-Fi toolkit
 
@@ -557,6 +590,7 @@ stall packet capture. Queue-full drops are counted and logged.
 | `netaresenal doctor` | Check host tools (`tshark`, `dumpcap`, `iw`, `airmon-ng`, `notify-send`) and capture permissions. `--json` for scripts. |
 | `netaresenal test-alert` | Send a synthetic alert through every configured channel. `--severity` selects the test severity. |
 | `netaresenal replay <file>` | Run detectors against a pcap/pcapng/JSON/JSONL file. `--mock-llm`, `--no-llm`, `--json`. |
+| `netaresenal agent [question]` | Read-only defensive agent over stored events. `--incidents`, `--report`, `--status`, `--minutes`, `--json`. |
 | `netaresenal dashboard` | Live `rich` view of recent alerts from SQLite. `--db`, `--refresh`. |
 | `netaresenal interfaces` | List physical and USB-backed interfaces with addresses and adapter names. `--all` includes loopback/bridge/virtual interfaces. |
 | `netaresenal monitor-mode <iface>` | Enter monitor mode on a wireless interface (`--off` to revert, `--status` to report). Rebinds RTL8188EUS adapters to the `8188eu` driver first. Needs root. |
@@ -1140,6 +1174,8 @@ Read [SECURITY.md](SECURITY.md) for reporting and hardening guidance.
 │   ├── capture/{tshark_runner,packet_parser,interfaces,network,wifi_toolkit}.py
 │   ├── evil_twin/{state,process,configs,portal,pmkid,orchestrator,models}.py
 │   ├── analysis/{flows,traffic,review}.py
+│   ├── agent/{models,profiles,registry,scope,policy,audit,incidents,prompts,model,runtime}.py
+│   ├── agent/tools/{base,read}.py
 │   ├── detectors/{base,port_scan,dns_tunnel,arp_spoof,traffic_spike,wifi_deauth,router_admin,beaconing,registry}.py
 │   ├── llm/{base,ollama_client,openai_client,anthropic_client,prompts,providers}.py
 │   ├── alerts/{base,telegram,discord,desktop}.py
@@ -1151,6 +1187,7 @@ Read [SECURITY.md](SECURITY.md) for reporting and hardening guidance.
 │   ├── fixtures/sample_packets.json
 │   ├── conftest.py
 │   ├── test_config_loader.py
+│   ├── test_agent_{config,policy,profiles,scope,audit,incidents,tools,runtime}.py
 │   ├── test_detectors.py
 │   ├── test_interfaces.py
 │   ├── test_llm_clients.py

@@ -29,6 +29,8 @@ from rich.table import Table
 from rich.text import Text
 
 from .. import __version__
+from ..agent.model import build_agent_model
+from ..agent.runtime import AgentRuntime
 from ..alerts import build_channels, build_test_alert
 from ..analysis.traffic import analyze_traffic
 from ..capture import wifi_toolkit
@@ -146,6 +148,9 @@ class Shell:
         self._wifi_nm_state = "unknown"
         self._wifi_monitor_active = False
         self._evil_twin_result: EvilTwinResult | None = None
+
+        # Defensive agent conversation, created on first use and closed on exit.
+        self._agent: AgentRuntime | None = None
 
     # -- output helpers ----------------------------------------------------
     def _write(self, text: str = "") -> None:
@@ -446,6 +451,10 @@ class Shell:
                     self.ctx.config.capture.interface, self._wifi_nm_state
                 )
             self._wifi_monitor_active = False
+        if self._agent is not None:
+            with contextlib.suppress(Exception):
+                self._agent.close()
+            self._agent = None
 
     # -- dispatch ----------------------------------------------------------
     def _dispatch(self, line: str) -> None:
@@ -462,7 +471,7 @@ class Shell:
 
         directory = self._current_directory()
         if directory is not None:
-            self._dispatch_in_directory(directory, name, parts[1:])
+            self._dispatch_in_directory(directory, name, parts[1:], raw=line)
             return
 
         target = resolve_directory(name)
@@ -471,7 +480,12 @@ class Shell:
                 self._enter_directory(target)
                 return
             # Allow one-shot use from the main menu: `wifi scan`, `config show`.
-            self._dispatch_in_directory(target, parts[1].lower(), parts[2:])
+            self._dispatch_in_directory(
+                target,
+                parts[1].lower(),
+                parts[2:],
+                raw=shlex.join(parts[1:]),
+            )
             return
 
         self._dispatch_global(name, parts[1:])
@@ -493,7 +507,7 @@ class Shell:
             self._error(f"{spec.name}: {exc}")
 
     def _dispatch_in_directory(
-        self, directory: Directory, name: str, args: list[str]
+        self, directory: Directory, name: str, args: list[str], *, raw: str = ""
     ) -> None:
         if name in {"exit", "back"}:
             if self._current_directory() is directory:
@@ -517,6 +531,9 @@ class Shell:
 
         entry = directory.command(name)
         if entry is None:
+            if directory.interactive:
+                self._agent_chat(raw or " ".join([name, *args]))
+                return
             self._error(
                 f"unknown command in {directory.name}: {name!r}; type `help` or `exit`"
             )
@@ -719,6 +736,138 @@ class Shell:
             return {"events": db.count_events(), "alerts": db.count_alerts()}
         finally:
             db.close()
+
+    # -- defensive agent ---------------------------------------------------
+    def _agent_runtime(self) -> AgentRuntime:
+        if self._agent is None:
+            model = None
+            try:
+                model = build_agent_model(self.ctx.config)
+            except NetaresenalError as exc:
+                self._print(
+                    Text(f"agent model unavailable: {exc}", style="yellow")
+                )
+            self._agent = AgentRuntime(
+                config=self.ctx.config,
+                model=model,
+                db_path=resolve_storage_path(self.ctx.config.storage.db_path),
+                audit_path=resolve_storage_path(self.ctx.config.agent.audit_path),
+            )
+            self._agent.start()
+        return self._agent
+
+    def _agent_chat(self, question: str) -> None:
+        if not question.strip():
+            self._print("usage: ask <question>")
+            return
+        try:
+            reply = self._agent_runtime().ask(question)
+        except NetaresenalError as exc:
+            self._error(str(exc))
+            return
+        except Exception as exc:
+            self._error(f"agent: {exc}")
+            return
+        self._print(Text(reply.text))
+        if reply.tool_calls:
+            self._print(Text("tools: " + ", ".join(reply.tool_calls), style="dim"))
+        if reply.used_fallback:
+            self._print(Text("local fallback; no action was taken.", style="dim"))
+
+    def command_agent_ask(self, args: list[str]) -> None:
+        self._agent_chat(" ".join(args))
+
+    def command_agent_incidents(self, args: list[str]) -> None:
+        minutes = self._parse_minutes(args)
+        if minutes is None:
+            return
+        try:
+            incidents = self._agent_runtime().list_incidents(minutes)
+        except NetaresenalError as exc:
+            self._error(str(exc))
+            return
+        if not incidents:
+            self._print(
+                Text(f"no incidents in the last {minutes} minute(s)", style="dim")
+            )
+            return
+        table = Table(title=f"Incidents ({len(incidents)})", box=None)
+        table.add_column("ID")
+        table.add_column("Severity")
+        table.add_column("Source")
+        table.add_column("Destination")
+        table.add_column("Detectors", overflow="fold")
+        table.add_column("Events", justify="right")
+        table.add_column("Last seen")
+        for incident in incidents:
+            severity = str(incident.get("severity", "")).upper()
+            table.add_row(
+                str(incident.get("id", "")),
+                Text(severity, style=_SEVERITY_STYLE.get(severity, "")),
+                str(incident.get("src_ip") or "-"),
+                str(incident.get("dst_ip") or "-"),
+                ", ".join(incident.get("detectors") or []),
+                str(incident.get("count", "")),
+                self._local_time(incident.get("updated_at")),
+            )
+        self._print(table)
+
+    def command_agent_report(self, args: list[str]) -> None:
+        minutes = self._parse_minutes(args)
+        if minutes is None:
+            return
+        try:
+            report = self._agent_runtime().report(minutes)
+        except NetaresenalError as exc:
+            self._error(str(exc))
+            return
+        self._print(Text(report))
+
+    def command_agent_status(self, args: list[str]) -> None:
+        try:
+            status = self._agent_runtime().status()
+        except NetaresenalError as exc:
+            self._error(str(exc))
+            return
+        table = Table(title="Defensive agent", box=None)
+        table.add_column("Setting")
+        table.add_column("Value", overflow="fold")
+        for key in (
+            "session",
+            "profile",
+            "model",
+            "autonomy",
+            "steps",
+            "max_steps",
+            "events",
+            "db",
+            "audit",
+        ):
+            table.add_row(key, str(status.get(key, "")))
+        self._print(table)
+
+    def command_agent_tools(self, args: list[str]) -> None:
+        try:
+            tools = self._agent_runtime().tools()
+        except NetaresenalError as exc:
+            self._error(str(exc))
+            return
+        table = Table(title="Agent tools", box=None)
+        table.add_column("Tool")
+        table.add_column("Risk")
+        table.add_column("Purpose", overflow="fold")
+        for tool in tools:
+            table.add_row(tool["name"], tool["risk"], tool["description"])
+        self._print(table)
+
+    def _parse_minutes(self, args: list[str], *, default: int = 1_440) -> int | None:
+        if not args:
+            return default
+        try:
+            return max(1, min(int(args[0]), 10_080))
+        except ValueError:
+            self._error(f"invalid minutes {args[0]!r}")
+            return None
 
     # -- monitor lifecycle -------------------------------------------------
     def command_run(self, args: list[str]) -> None:

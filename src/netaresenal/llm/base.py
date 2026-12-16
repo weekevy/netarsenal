@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..config.models import Severity
 from ..detectors.base import Event
+from ..errors import LLMError
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,15 @@ class LLMClient(ABC):
     @abstractmethod
     def health_check(self) -> bool:
         """Return True when the provider is reachable and configured."""
+
+    def chat(self, messages: list[dict[str, str]]) -> str:
+        """Return a raw conversation response.
+
+        Implemented by conversation-capable providers. The agent validates the
+        response itself, so a provider cannot execute anything by replying.
+        """
+
+        raise LLMError(f"{self.name} does not support conversational chat")
 
     def close(self) -> None:
         """Release provider resources (no-op by default)."""
@@ -213,3 +223,14 @@ class MockLLMClient(LLMClient):
 
     def health_check(self) -> bool:
         return True
+
+    def chat(self, messages: list[dict[str, str]]) -> str:
+        return json.dumps(
+            {
+                "type": "answer",
+                "text": (
+                    "The offline mock LLM only supports event analysis; "
+                    "configure a provider for conversational answers."
+                ),
+            }
+        )

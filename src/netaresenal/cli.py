@@ -17,6 +17,8 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__
+from .agent.model import build_agent_model
+from .agent.runtime import AgentRuntime
 from .alerts import build_channels, build_test_alert
 from .alerts.desktop import DesktopChannel
 from .capture import wifi_toolkit
@@ -394,6 +396,128 @@ def replay(
             item.analysis.summary,
         )
     console.print(table)
+
+
+@app.command("agent")
+def agent_command(
+    question: str | None = typer.Argument(
+        None, help="Question for the read-only defensive agent."
+    ),
+    report: bool = typer.Option(
+        False, "--report", help="Draft a deterministic incident report."
+    ),
+    incidents: bool = typer.Option(
+        False, "--incidents", help="List correlated incidents."
+    ),
+    status: bool = typer.Option(False, "--status", help="Show agent status."),
+    minutes: int = typer.Option(
+        1_440, "--minutes", min=1, max=10_080, help="Look-back window in minutes."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to config.yaml."),
+    env_file: Path | None = typer.Option(None, "--env-file", help="Path to .env."),
+) -> None:
+    """Ask the defensive agent, or print incidents and reports.
+
+    The agent is read-only in this milestone: it can query stored events and
+    draft reports, but cannot block traffic, scan, or capture.
+    """
+
+    runtime: AgentRuntime | None = None
+    try:
+        cfg = load_config(config, env_file)
+        apply_theme(console, cfg.ui.theme.value)
+        model = None
+        try:
+            model = build_agent_model(cfg)
+        except NetaresenalError as exc:
+            console.print(
+                f"[warning]agent model unavailable: {exc}[/warning] "
+                "Falling back to local evidence summaries."
+            )
+        runtime = AgentRuntime(
+            config=cfg,
+            model=model,
+            db_path=resolve_storage_path(cfg.storage.db_path),
+            audit_path=resolve_storage_path(cfg.agent.audit_path),
+        )
+
+        if status:
+            payload = runtime.status()
+            if as_json:
+                typer.echo(json.dumps(payload, indent=2))
+            else:
+                for key, value in payload.items():
+                    console.print(f"{key}: {value}")
+            return
+
+        if incidents:
+            rows = runtime.list_incidents(minutes)
+            if as_json:
+                typer.echo(json.dumps(rows, indent=2))
+                return
+            if not rows:
+                console.print(
+                    f"[dim]no incidents in the last {minutes} minute(s)[/dim]"
+                )
+                return
+            table = Table(title=f"Incidents ({len(rows)})")
+            table.add_column("ID")
+            table.add_column("Severity")
+            table.add_column("Source")
+            table.add_column("Destination")
+            table.add_column("Detectors", overflow="fold")
+            table.add_column("Events", justify="right")
+            for row in rows:
+                table.add_row(
+                    str(row.get("id", "")),
+                    str(row.get("severity", "")).upper(),
+                    str(row.get("src_ip") or "-"),
+                    str(row.get("dst_ip") or "-"),
+                    ", ".join(row.get("detectors") or []),
+                    str(row.get("count", "")),
+                )
+            console.print(table)
+            return
+
+        if report:
+            text = runtime.report(minutes)
+            if as_json:
+                typer.echo(json.dumps({"report": text}, indent=2))
+            else:
+                console.print(text)
+            return
+
+        if not question:
+            console.print(
+                "[warning]usage: netaresenal agent \"what happened?\" "
+                "or --incidents / --report / --status[/warning]"
+            )
+            raise typer.Exit(2)
+
+        reply = runtime.ask(question)
+        if as_json:
+            typer.echo(
+                json.dumps(
+                    {
+                        "text": reply.text,
+                        "tool_calls": reply.tool_calls,
+                        "used_fallback": reply.used_fallback,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            console.print(reply.text)
+            if reply.tool_calls:
+                console.print(
+                    f"[dim]tools: {', '.join(reply.tool_calls)}[/dim]"
+                )
+    except NetaresenalError as exc:
+        _fail(exc)
+    finally:
+        if runtime is not None:
+            runtime.close()
 
 
 @app.command("dashboard")

@@ -205,3 +205,144 @@ def test_monitor_mode_requires_iw(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert result.exit_code == 1
     assert "iw is not installed" in result.output
+
+
+def _agent_config(tmp_path: Path) -> tuple[Path, Path, Path]:
+    from datetime import UTC, datetime, timedelta
+
+    from netaresenal.config.models import Severity
+    from netaresenal.detectors.base import Event
+    from netaresenal.storage.db import Database
+
+    db_path = tmp_path / "events.db"
+    database = Database(db_path)
+    database.insert_event(
+        Event(
+            timestamp=datetime.now(UTC) - timedelta(minutes=5),
+            detector="port_scan",
+            src_ip="10.0.0.66",
+            dst_ip="10.0.0.10",
+            severity_hint=Severity.HIGH,
+            raw_features={"unique_ports": 25},
+        )
+    )
+    database.close()
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                "llm:",
+                "  enabled: false",
+                "storage:",
+                f"  db_path: {db_path}",
+                "agent:",
+                f"  audit_path: {tmp_path / 'agent_audit.jsonl'}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return config_path, tmp_path / ".env", db_path
+
+
+def test_agent_status_json_reports_storage(tmp_path: Path) -> None:
+    config_path, env_path, db_path = _agent_config(tmp_path)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "agent",
+            "--status",
+            "--json",
+            "--config",
+            str(config_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["profile"] == "defensive"
+    assert payload["events"] == 1
+    assert payload["db"] == str(db_path)
+
+
+def test_agent_incidents_json(tmp_path: Path) -> None:
+    config_path, env_path, _ = _agent_config(tmp_path)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "agent",
+            "--incidents",
+            "--minutes",
+            "60",
+            "--json",
+            "--config",
+            str(config_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.stdout)
+    assert len(rows) == 1
+    assert rows[0]["src_ip"] == "10.0.0.66"
+    assert rows[0]["detectors"] == ["port_scan"]
+
+
+def test_agent_report_prints_markdown(tmp_path: Path) -> None:
+    config_path, env_path, _ = _agent_config(tmp_path)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "agent",
+            "--report",
+            "--minutes",
+            "60",
+            "--config",
+            str(config_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.stdout.split())
+    assert "# Defensive incident report" in output
+    assert "No response action was taken" in output
+
+
+def test_agent_question_uses_local_fallback_without_provider(tmp_path: Path) -> None:
+    config_path, env_path, _ = _agent_config(tmp_path)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "agent",
+            "what happened?",
+            "--config",
+            str(config_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "No LLM provider is configured" in result.stdout
+    assert "port_scan" in result.stdout
+
+
+def test_agent_without_arguments_prints_usage(tmp_path: Path) -> None:
+    config_path, env_path, _ = _agent_config(tmp_path)
+
+    result = CliRunner().invoke(
+        app,
+        ["agent", "--config", str(config_path), "--env-file", str(env_path)],
+    )
+
+    assert result.exit_code == 2
+    assert "usage: netaresenal agent" in result.output

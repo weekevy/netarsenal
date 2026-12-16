@@ -63,5 +63,26 @@ class OllamaClient(LLMClient):
         except (httpx.HTTPError, httpx.InvalidURL, ValueError):
             return False
 
+    def chat(self, messages: list[dict[str, str]]) -> str:
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0.2},
+        }
+        try:
+            response = self._client.post(f"{self.base_url}/api/chat", json=payload)
+            response.raise_for_status()
+            data = response.json()
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+            raise LLMError(f"Ollama request failed ({type(exc).__name__})") from exc
+
+        message = data.get("message") if isinstance(data, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            raise LLMError("Ollama returned an empty response")
+        return content
+
     def close(self) -> None:
         self._client.close()

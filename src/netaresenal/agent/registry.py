@@ -10,6 +10,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from pydantic import BaseModel
+
 from ..errors import AgentError
 from .models import Risk
 
@@ -21,6 +23,7 @@ class ToolSpec:
     name: str
     description: str
     risk: Risk
+    args_model: type[BaseModel] | None = None
     requires_scope: bool = False
     supports_dry_run: bool = False
     always_allowed: bool = False

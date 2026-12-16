@@ -50,7 +50,8 @@ storage:
 ui:
   theme: mono
 agent:
-  # M0 foundation: disabled until the agent runtime lands.
+  # Reserved for background/active operation. Read-only defensive queries
+  # (`netaresenal agent`, the shell `agent` module) run when the operator asks.
   enabled: false
   profile: defensive
   autonomy: approve

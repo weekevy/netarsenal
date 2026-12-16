@@ -1311,3 +1311,99 @@ def test_shell_sniff_on_uses_configured_bpf(
         time.sleep(0.01)
 
     assert shell._sniff_filter == "udp"
+
+
+def _seed_agent_events(db_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from netaresenal.config.models import Severity
+    from netaresenal.detectors.base import Event
+    from netaresenal.storage.db import Database
+
+    database = Database(db_path)
+    now = datetime.now(UTC)
+    database.insert_event(
+        Event(
+            timestamp=now - timedelta(minutes=5),
+            detector="port_scan",
+            src_ip="10.0.0.66",
+            dst_ip="10.0.0.10",
+            severity_hint=Severity.HIGH,
+            raw_features={"unique_ports": 25},
+        )
+    )
+    database.close()
+
+
+def test_shell_agent_status_and_tools_are_read_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell.ctx.set("storage.db", str(tmp_path / "events.db"))
+    shell.ctx.set("agent.audit_path", str(tmp_path / "agent.jsonl"))
+
+    shell._dispatch("agent status")
+    shell._dispatch("agent tools")
+    output = capsys.readouterr().out
+
+    assert "Defensive agent" in output
+    assert "query_events" in output
+    assert "read" in output
+    assert "block_ip" not in output
+    assert shell._agent is not None
+
+    shell._shutdown()
+    assert shell._agent is None
+
+
+def test_shell_agent_free_text_uses_local_fallback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "events.db"
+    _seed_agent_events(db_path)
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell.ctx.set("storage.db", str(db_path))
+    shell.ctx.set("agent.audit_path", str(tmp_path / "agent.jsonl"))
+    shell.ctx.set("llm.enabled", "false")
+
+    shell._dispatch("agent")
+    shell._dispatch("agent what happened?")
+    output = " ".join(capsys.readouterr().out.split())
+
+    assert "No LLM provider is configured" in output
+    assert "port_scan" in output
+    assert "local fallback" in output
+    shell._shutdown()
+
+
+def test_shell_agent_incidents_and_report(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "events.db"
+    _seed_agent_events(db_path)
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell.ctx.set("storage.db", str(db_path))
+    shell.ctx.set("agent.audit_path", str(tmp_path / "agent.jsonl"))
+
+    shell._dispatch("agent incidents 60")
+    incidents = capsys.readouterr().out
+    assert "Incidents (1)" in incidents
+    assert "10.0.0.66" in incidents
+
+    shell._dispatch("agent report 60")
+    report = " ".join(capsys.readouterr().out.split())
+    assert "# Defensive incident report" in report
+    assert "No response action was taken" in report
+    shell._shutdown()
+
+
+def test_shell_agent_rejects_invalid_minutes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shell = Shell(tmp_path / "config.yaml", tmp_path / ".env")
+    shell.ctx.set("storage.db", str(tmp_path / "events.db"))
+    shell.ctx.set("agent.audit_path", str(tmp_path / "agent.jsonl"))
+
+    shell._dispatch("agent incidents nonsense")
+    assert "invalid minutes" in capsys.readouterr().out
+    shell._shutdown()

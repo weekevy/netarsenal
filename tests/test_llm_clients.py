@@ -14,6 +14,7 @@ from netaresenal.errors import LLMError
 from netaresenal.llm import AnthropicClient, build_llm_client, provider_info
 from netaresenal.llm.base import (
     LLMAnalysis,
+    LLMClient,
     MockLLMClient,
     fallback_analysis,
     parse_llm_analysis,
@@ -325,3 +326,122 @@ def test_provider_metadata_and_missing_keys() -> None:
         llm_enabled=True, alert_channels=[]
     )
     assert "CUSTOM_API_KEY" not in custom
+
+
+def test_ollama_chat_returns_raw_content() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/chat"
+        body = json.loads(request.content)
+        assert body["stream"] is False
+        assert body["messages"] == [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "status?"},
+        ]
+        return httpx.Response(200, json={"message": {"content": "all clear"}})
+
+    client = OllamaClient(
+        base_url="http://ollama.test",
+        model="mistral",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        reply = client.chat(
+            [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "status?"},
+            ]
+        )
+    finally:
+        client.close()
+
+    assert reply == "all clear"
+
+
+def test_openai_chat_retries_without_json_mode() -> None:
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/chat/completions"
+        body = json.loads(request.content)
+        calls.append(body)
+        if len(calls) == 1:
+            return httpx.Response(422, json={"error": "unsupported"})
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": '{"type":"answer"}'}}]}
+        )
+
+    client = OpenAIClient(
+        api_key="sk-test",
+        base_url="http://openai.test/v1",
+        model="gpt-test",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        reply = client.chat([{"role": "user", "content": "status?"}])
+    finally:
+        client.close()
+
+    assert len(calls) == 2
+    assert "response_format" not in calls[1]
+    assert reply == '{"type":"answer"}'
+
+
+def test_anthropic_chat_splits_system_prompt() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/messages"
+        body = json.loads(request.content)
+        assert body["system"] == "be brief\n\nalso be kind"
+        assert body["messages"] == [
+            {"role": "user", "content": "status?"},
+            {"role": "assistant", "content": "looking"},
+            {"role": "user", "content": "and now?"},
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "content": [
+                    {"type": "text", "text": "ok"},
+                    {"type": "tool_use", "text": "ignored"},
+                ]
+            },
+        )
+
+    client = AnthropicClient(
+        api_key="sk-ant-test",
+        base_url="http://anthropic.test/v1",
+        model="claude-test",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        reply = client.chat(
+            [
+                {"role": "system", "content": "be brief"},
+                {"role": "system", "content": "also be kind"},
+                {"role": "user", "content": "status?"},
+                {"role": "assistant", "content": "looking"},
+                {"role": "user", "content": "and now?"},
+            ]
+        )
+    finally:
+        client.close()
+
+    assert reply == "ok"
+
+
+def test_mock_client_chat_returns_json_answer() -> None:
+    reply = MockLLMClient().chat([{"role": "user", "content": "hi"}])
+    assert json.loads(reply)["type"] == "answer"
+
+
+def test_base_chat_raises_for_unsupported_provider() -> None:
+    class Minimal(LLMClient):
+        name = "minimal"
+
+        def analyze(self, event: Event) -> LLMAnalysis:
+            return fallback_analysis(event)
+
+        def health_check(self) -> bool:
+            return True
+
+    with pytest.raises(LLMError, match="does not support conversational chat"):
+        Minimal().chat([{"role": "user", "content": "hi"}])

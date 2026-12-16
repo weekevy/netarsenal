@@ -87,5 +87,36 @@ class OpenAIClient(LLMClient):
         except (httpx.HTTPError, httpx.InvalidURL, ValueError):
             return False
 
+    def chat(self, messages: list[dict[str, str]]) -> str:
+        url = f"{self.base_url}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.2,
+            "max_tokens": 1024,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            response = self._client.post(url, headers=self._headers, json=payload)
+            if response.status_code in (400, 422):
+                logger.debug("Provider rejected response_format; retrying in text mode")
+                payload.pop("response_format", None)
+                response = self._client.post(url, headers=self._headers, json=payload)
+            response.raise_for_status()
+            data = response.json()
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+            raise LLMError(f"OpenAI-compatible request failed ({type(exc).__name__})") from exc
+
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices:
+            raise LLMError("OpenAI-compatible provider returned no choices")
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        message_obj = first.get("message")
+        message = message_obj if isinstance(message_obj, dict) else {}
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise LLMError("OpenAI-compatible provider returned empty content")
+        return content
+
     def close(self) -> None:
         self._client.close()
