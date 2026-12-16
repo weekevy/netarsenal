@@ -1,0 +1,40 @@
+# Example engagement scope for the agent's engagement profile.
+#
+# Copy to config/engagement.yaml only for a network you own or are explicitly
+# authorized to test. The policy engine treats this file as the hard boundary:
+# targets outside it are denied, and active tools need per-action approval.
+#
+# `expires` must include a timezone. An expired scope cannot be loaded.
+engagement: "Lab AP validation"
+authorized_by: "operator"
+expires: "2026-12-31T23:59:59Z"
+
+targets:
+  # CIDRs cover IP-level tools.
+  cidrs:
+    - 192.168.50.0/24
+  # BSSIDs and SSIDs cover the wireless tools.
+  bssids:
+    - AA:BB:CC:DD:EE:FF
+  ssids:
+    - Lab-Net
+
+# Tools the engagement profile may propose. Anything else is denied even if
+# the model asks for it.
+allowed_attacks:
+  - wifi_recon
+  - wifi_clients
+  - evil_twin_plan
+  - evil_twin_start
+  - evil_twin_status
+  - evil_twin_stop
+  - handshake_capture
+  - wpa_wordlist_crack
+  - draft_report
+
+limits:
+  max_session_seconds: 600
+  max_deauth_frames: 20
+  max_crack_seconds: 900
+  max_concurrent_sessions: 1
+  max_targets_per_run: 1

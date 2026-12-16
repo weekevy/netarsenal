@@ -33,3 +33,15 @@ class AuthorizationError(NetaresenalError):
 
 class EvilTwinError(NetaresenalError):
     """An Evil Twin orchestration step failed."""
+
+
+class AgentError(NetaresenalError):
+    """The agent runtime or its policy layer rejected an operation."""
+
+
+class ScopeError(AgentError):
+    """An engagement scope is missing, malformed, or expired."""
+
+
+class AuditError(AgentError):
+    """The agent audit log is unreadable or inconsistent."""

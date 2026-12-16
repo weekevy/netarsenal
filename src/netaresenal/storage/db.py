@@ -70,6 +70,72 @@ CREATE TABLE IF NOT EXISTS review_findings (
 
 CREATE INDEX IF NOT EXISTS idx_review_feedback_created_at ON review_feedback (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_review_findings_created_at ON review_findings (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS incidents (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    detectors TEXT NOT NULL,
+    src_ip TEXT,
+    dst_ip TEXT,
+    summary TEXT NOT NULL,
+    event_ids TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    id TEXT PRIMARY KEY,
+    profile TEXT NOT NULL,
+    autonomy TEXT NOT NULL,
+    scope_name TEXT,
+    model TEXT,
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES agent_sessions (id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_proposals (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    args_json TEXT NOT NULL,
+    risk TEXT NOT NULL,
+    why TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    approved_by TEXT,
+    FOREIGN KEY (session_id) REFERENCES agent_sessions (id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_executions (
+    id TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL,
+    argv_json TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    artifacts_json TEXT NOT NULL,
+    rollback_token TEXT,
+    FOREIGN KEY (proposal_id) REFERENCES agent_proposals (id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_incidents_created_at ON incidents (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents (status);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages (session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_proposals_session ON agent_proposals (session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_executions_proposal ON agent_executions (proposal_id);
 """
 
 

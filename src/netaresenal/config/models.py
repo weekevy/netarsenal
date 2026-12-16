@@ -87,6 +87,21 @@ class EvilTwinStrategy(StrEnum):
     BOTH = "both"
 
 
+class AgentProfile(StrEnum):
+    """Agent operating profile."""
+
+    DEFENSIVE = "defensive"
+    ENGAGEMENT = "engagement"
+
+
+class Autonomy(StrEnum):
+    """How far the agent may act without operator approval."""
+
+    SUGGEST = "suggest"
+    APPROVE = "approve"
+    AUTO_SCOPE = "auto_scope"
+
+
 class WpaMode(StrEnum):
     """Rogue AP security mode."""
 
@@ -192,6 +207,32 @@ class UIConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     theme: UITheme = UITheme.DEFAULT
+
+
+class AgentConfig(BaseModel):
+    """Runtime settings for the interactive security agent.
+
+    The agent is disabled by default. Active tools always require approval;
+    ``tool_allowlist`` can only restrict the tools a profile offers, never add
+    new ones.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    profile: AgentProfile = AgentProfile.DEFENSIVE
+    autonomy: Autonomy = Autonomy.APPROVE
+    auto_start: bool = False
+    incident_window_seconds: float = Field(default=120.0, gt=0, le=86_400)
+    incident_quiet_seconds: float = Field(default=30.0, ge=0, le=3600)
+    max_steps: int = Field(default=12, ge=1, le=100)
+    max_session_seconds: float = Field(default=300.0, gt=0, le=86_400)
+    max_context_messages: int = Field(default=24, ge=2, le=500)
+    dry_run_active: bool = True
+    audit_path: str = "data/agent_audit.jsonl"
+    scope_file: str = "config/engagement.yaml"
+    model_timeout_seconds: float = Field(default=60.0, gt=0, le=600)
+    tool_allowlist: list[str] = Field(default_factory=list)
 
 
 class EvilTwinTarget(BaseModel):
@@ -467,6 +508,7 @@ class AppConfig(BaseModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     ui: UIConfig = Field(default_factory=UIConfig)
     evil_twin: EvilTwinConfig = Field(default_factory=EvilTwinConfig)
+    agent: AgentConfig = Field(default_factory=AgentConfig)
     secrets: Secrets = Field(default_factory=Secrets, exclude=True)
 
     def missing_required_settings(self) -> list[str]:

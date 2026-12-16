@@ -49,6 +49,22 @@ storage:
   jsonl_path: data/events.jsonl
 ui:
   theme: mono
+agent:
+  # M0 foundation: disabled until the agent runtime lands.
+  enabled: false
+  profile: defensive
+  autonomy: approve
+  auto_start: false
+  incident_window_seconds: 120.0
+  incident_quiet_seconds: 30.0
+  max_steps: 12
+  max_session_seconds: 300.0
+  max_context_messages: 24
+  dry_run_active: true
+  audit_path: data/agent_audit.jsonl
+  scope_file: config/engagement.yaml
+  model_timeout_seconds: 60.0
+  tool_allowlist: []
 evil_twin:
   # Deprecated and ignored; kept so older config files still load.
   authorized: false

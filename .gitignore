@@ -16,6 +16,9 @@ captures/
 *.pcapng
 *.cap
 
+# Per-engagement authorization (keep the example tracked)
+config/engagement.yaml
+
 # Python
 __pycache__/
 *.py[cod]
